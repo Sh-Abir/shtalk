@@ -1,0 +1,25 @@
+# IDE / local machine
+.idea/
+*.iml
+local.properties
+.gradle/
+.gradle-local/
+.kotlin/
+
+# Build outputs
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Release artifacts (attach APKs to GitHub Releases instead)
+*.apk
+release/staging/*.png
+release/staging/*.xml
+release/publish-error.txt
+release/staging/publish-elevated.*
+
+# OS files
+.DS_Store
+Thumbs.db

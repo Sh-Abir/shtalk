@@ -1,0 +1,7 @@
+{
+  "versionCode": 56,
+  "versionName": "1.6.1",
+  "apkUrl": "https://amader-net.com/static/downloads/shtalk/shtalk-1.6.1.apk",
+  "releaseNotes": "Recents now shows every call without the old 100-row or 12-per-day cap, while repeated calls on the same number/day stay compact with a count. ShTalk handles tel:/sip:/sips: links from Android's chooser and has an in-app Open call link option; every link shows Call via SIM / Call via SIP. Samsung-style call notification, audio routing, proximity behavior, haptics, recording, speed dial and the original in-call layout are unchanged.",
+  "sha256": "51f001f7e08b77b3ec2d9bea0042a40d68ac2a3f8241780cdb9f8a5705a5ac3b"
+}
