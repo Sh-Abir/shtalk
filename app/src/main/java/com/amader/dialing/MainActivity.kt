@@ -125,27 +125,29 @@ class MainActivity : Activity() {
     else dp(24)
     // Appearance can follow the system or be explicitly pinned by the user.
     private val darkMode: Boolean
-        get() = when(getSharedPreferences("ui",MODE_PRIVATE).getString("theme","system")){
-            "dark"->true
-            "light"->false
+        get() = when(getSharedPreferences("ui",MODE_PRIVATE).getString("theme","one_system")){
+            "one_dark","ultimate_dark","dark"->true
+            "one_light","ultimate_light","light"->false
             else->(resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES
         }
+    private val themeName:String get()=getSharedPreferences("ui",MODE_PRIVATE).getString("theme","one_system")?:"one_system"
+    private val ultimateTheme:Boolean get()=themeName.startsWith("ultimate_")||themeName=="aurora"
     // Exact Samsung One UI tokens (values/colors.xml):
     //  basic_token_gray_100 #010102 (primary), gray_50 #848487 (secondary light),
     //  gray_40 #A3A3A7 (secondary dark), sys_background_light #F3F3F5.
-    private val ink get() = if(darkMode) 0xFFFAFAFF.toInt() else 0xFF010102.toInt()
-    private val mutedInk get() = if(darkMode) 0xFF99999E.toInt() else 0xFF848487.toInt()
+    private val ink get() = if(darkMode) 0xFFF7F5FF.toInt() else if(ultimateTheme) 0xFF17152A.toInt() else 0xFF010102.toInt()
+    private val mutedInk get() = if(darkMode) 0xFFAAA5B8.toInt() else if(ultimateTheme) 0xFF706B86.toInt() else 0xFF848487.toInt()
     // One UI uses a slightly lifted charcoal for the keypad tab and a true black
     // for the call log / contacts lists (sampled from the Samsung reference).
-    private val page get() = if(!darkMode) { if(tab=="Keypad") 0xFFFCFCFF.toInt() else 0xFFF3F3F5.toInt() } else { if(tab=="Keypad") 0xFF17171A.toInt() else 0xFF000000.toInt() }
-    private val surface get() = if(darkMode) 0xFF17171A.toInt() else 0xFFFCFCFF.toInt()
-    private val softSurface get() = if(darkMode) 0xFF2D2D30.toInt() else 0xFFF3F3F5.toInt()
+    private val page get() = if(ultimateTheme) (if(darkMode) 0xFF0F1020.toInt() else 0xFFF7F5FF.toInt()) else if(!darkMode) { if(tab=="Keypad") 0xFFFCFCFF.toInt() else 0xFFF3F3F5.toInt() } else { if(tab=="Keypad") 0xFF17171A.toInt() else 0xFF000000.toInt() }
+    private val surface get() = if(ultimateTheme) (if(darkMode) 0xFF191A31.toInt() else 0xFFFFFFFF.toInt()) else if(darkMode) 0xFF17171A.toInt() else 0xFFFCFCFF.toInt()
+    private val softSurface get() = if(ultimateTheme) (if(darkMode) 0xFF292A49.toInt() else 0xFFF0EDFF.toInt()) else if(darkMode) 0xFF2D2D30.toInt() else 0xFFF3F3F5.toInt()
     // Samsung One UI list divider: #e4e4e7 light / #3a3a3d dark (sesl_list_divider_color).
-    private val divider get() = if(darkMode) 0xFF3A3A3D.toInt() else 0xFFE4E4E7.toInt()
+    private val divider get() = if(ultimateTheme) (if(darkMode) 0xFF3B3C60.toInt() else 0xFFE2DDF5.toInt()) else if(darkMode) 0xFF3A3A3D.toInt() else 0xFFE4E4E7.toInt()
     // calllog_list_missedcall_nametext = #e93b0c (values/colors.xml:222).
     private val missedInk get() = 0xFFE93B0C.toInt()
     private val blue = Color.rgb(56, 122, 255)
-    private val accent get() = if(darkMode) 0xFF11A85F.toInt() else 0xFF009F50.toInt()
+    private val accent get() = if(ultimateTheme) (if(darkMode) 0xFFB8A1FF.toInt() else 0xFF6650D9.toInt()) else if(darkMode) 0xFF11A85F.toInt() else 0xFF009F50.toInt()
     // Samsung InCallUI tokens (values/colors.xml): basic_token_green_50/20 and
     // basic_token_red_50. Used for the SIP in-call control states and End Call.
     private val callActive get() = if(darkMode) Color.rgb(90,224,160) else Color.rgb(17,168,95)
@@ -1241,7 +1243,7 @@ class MainActivity : Activity() {
             callLogSelectMode=false;selectedCallLogs.clear();callLogVisibleEntries.clear()
         }
         if(!searchOpen)searchEditText=null
-        val screenKey="$tab|$recentsPage|$queryText|$callFilter|$keypadCollapsed|$darkMode|$expandedRecentKey|$expandedContactKey|$searchOpen|$callLogSelectMode|${selectedCallLogs.size}"
+        val screenKey="$tab|$recentsPage|$queryText|$callFilter|$keypadCollapsed|$themeName|$expandedRecentKey|$expandedContactKey|$searchOpen|$callLogSelectMode|${selectedCallLogs.size}"
         // An empty rendered key is the existing invalidation signal used by
         // contact/call-log/theme updates. Do not reuse an old root after one
         // of those updates.
@@ -3072,8 +3074,8 @@ class MainActivity : Activity() {
             },LinearLayout.LayoutParams(-1,dp(48)))
         })
 
-        val themeValues=listOf("system","light","dark")
-        val themeTitles=listOf("Same as device","Light","Dark")
+        val themeValues=listOf("one_system","one_light","one_dark","ultimate_system","ultimate_light","ultimate_dark")
+        val themeTitles=listOf("One UI · System","One UI · Light","One UI · Dark","Ultimate · System","Ultimate · Light","Ultimate · Dark")
         val themePrefs=getSharedPreferences("ui",MODE_PRIVATE)
         val themeSpinner=settingsSpinner(themeTitles,themeValues.indexOf(themePrefs.getString("theme","system"))){position->
             if(themePrefs.getString("theme","system")!=themeValues[position]){
