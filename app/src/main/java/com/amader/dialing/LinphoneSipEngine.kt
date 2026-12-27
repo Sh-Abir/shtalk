@@ -12,8 +12,6 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.wifi.WifiManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.Manifest
@@ -38,8 +36,6 @@ import java.io.File
 
 /** Small process-wide liblinphone owner for account registration and outgoing audio calls. */
 object LinphoneSipEngine {
-    private enum class Route { EARPIECE, SPEAKER, BLUETOOTH }
-    @Volatile private var requestedRoute: Route = Route.EARPIECE
     private const val BT_TAG = "ShtalkBT"
     @Volatile var status: String = "Not configured"
         private set
@@ -69,13 +65,7 @@ object LinphoneSipEngine {
     @Volatile var lastError: String = ""
         private set
     @Volatile private var core: Core? = null
-    // True when the last call's teardown stopped the liblinphone core. The
-    // next outgoing call restarts it, so between calls there is no transport,
-    // no keep-alive and no lingering REGISTER on the provider.
-    @Volatile private var coreStopped: Boolean = false
     @Volatile private var activeCall: Call? = null
-    @Volatile private var secondCall: Call? = null
-    @Volatile private var conferenceActive = false
     @Volatile private var manualRecording: Boolean = false
     @Volatile private var activeRecordingFile: File? = null
     @Volatile private var recordingExportStarted: Boolean = false
@@ -137,7 +127,6 @@ object LinphoneSipEngine {
     // Samsung keeps the headset as the default for each new call, but honours an
     // explicit "use earpiece/speaker" choice until that call ends.
     @Volatile private var btUserDisabled = false
-    @Volatile private var bluetoothUserSelected = false
     @Volatile private var btConnectionReceiverRegistered = false
     // getProfileProxy() can silently never call back. Without a timeout the
     // "connecting" flag stays true forever and no headset is ever detected.
@@ -253,10 +242,7 @@ object LinphoneSipEngine {
             when (btState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     headsetConnected = true
-                    // A phone held to the ear owns the route. Merely seeing
-                    // HFP connect must not steal the live call from earpiece
-                    // and move it to Bluetooth in the middle of a call.
-                    if (hasLiveCall() && (!proximityNear || bluetoothUserSelected) && !btUserDisabled) {
+                    if (hasLiveCall()) {
                         // A headset connected mid-call always wins over the
                         // proximity/speaker route: Shtalk audio must be on BT.
                         synchronized(routeLock) {
@@ -295,26 +281,6 @@ object LinphoneSipEngine {
         val s = callState
         return activeCall != null && s != Call.State.Idle && s != Call.State.End &&
             s != Call.State.Error && s != Call.State.Released
-    }
-
-    fun callQualitySummary(): String {
-        val call = activeCall ?: return "Network: waiting"
-        return try {
-            val quality = call.currentQuality
-            val stats = call.audioStats
-            val level = when {
-                quality >= 4.0f -> "Excellent"
-                quality >= 3.0f -> "Good"
-                quality >= 2.0f -> "Fair"
-                else -> "Poor"
-            }
-            val loss = ((stats?.receiverLossRate ?: 0f) * 100f).coerceAtLeast(0f)
-            val jitter = stats?.receiverInterarrivalJitter ?: 0f
-            val rtt = stats?.roundTripDelay ?: 0f
-            "$level · ${rtt.toInt()}ms · loss ${"%.1f".format(java.util.Locale.US,loss)}% · jitter ${jitter.toInt()}ms"
-        } catch (_: Exception) {
-            "Network: unavailable"
-        }
     }
 
     /** Issued by SipCallNotificationService.start() before connectForCall().
@@ -377,19 +343,8 @@ object LinphoneSipEngine {
 
     @Synchronized
     fun initialize(context: Context) {
+        if (core != null) return
         appContext = context.applicationContext
-        val existing = core
-        if (existing != null) {
-            // A previous call ended and hard-stopped the core. Bring the same
-            // core back up for this dial; the account is added afterwards.
-            if (coreStopped) {
-                try {
-                    existing.start()
-                    coreStopped = false
-                } catch (_: Exception) { }
-            }
-            return
-        }
         setupBluetooth(context.applicationContext)
         val factory = Factory.instance()
         val created = factory.createCore(null, null, context.applicationContext)
@@ -530,9 +485,6 @@ object LinphoneSipEngine {
                 startBluetoothScoForCall()
                 requestBluetoothRoute()
             } catch (_: Exception) { }
-            // activeCall is assigned later in this callback, so wait a beat and
-            // apply a near/far reading that arrived while the line was connecting.
-            mainHandler.postDelayed({ reapplyProximityIfNeeded() }, 200L)
         }
         if ((state == Call.State.End || state == Call.State.Error || state == Call.State.Released) && callStartedAt > 0L) {
             lastCallDurationSeconds = ((System.currentTimeMillis() - callStartedAt) / 1_000L).toInt().coerceAtLeast(0)
@@ -636,9 +588,7 @@ object LinphoneSipEngine {
             val server = factory.createAddress("sip:$host") ?: error("Invalid SIP server")
             params.identityAddress = identity
             params.serverAddress = server
-            val selectedTransport=if(transportName.equals("AUTO",true)) autoTransport(context) else transportName.uppercase()
-            publish("Connecting for call", "Network auto-optimizer: ${networkRoute(context)} · SIP $selectedTransport")
-            params.transport = when (selectedTransport) {
+            params.transport = when (transportName.uppercase()) {
                 "TCP" -> TransportType.Tcp
                 "TLS" -> TransportType.Tls
                 else -> TransportType.Udp
@@ -655,7 +605,7 @@ object LinphoneSipEngine {
                 error("Could not add SIP account (error $result)")
             }
             engine.defaultAccount = account
-            publish("Connecting for call", "Opening SIP line via $selectedTransport")
+            publish("Connecting for call", "Opening SIP line")
         } catch (e: Exception) {
             publish("Failed", e.localizedMessage ?: "SIP setup failed")
             disconnectAfterCall(gen)
@@ -702,84 +652,41 @@ object LinphoneSipEngine {
         registered = false
         // From this moment on, no registration callback belongs to us.
         currentAccount = null
-        // Kill EVERY leg, not just the tracked one. A conference, a held
-        // second call or a stuck dialog would otherwise keep media and the
-        // account alive after the visible call has already ended.
-        try {
-            core?.terminateAllCalls()
-        } catch (_: Exception) { }
-        activeCall = null
-        secondCall = null
-        conferenceActive = false
-        Log.d("ShtalkSIP", "teardown gen=$gen: all calls terminated, unregistering")
-        // Keep the terminal state for the notification service and the call
-        // screen to observe. hasLiveCall() already reports false because the
-        // call references are cleared, so state=Idle here would hide the end
-        // from the service poll and leave a stale call pill.
-        publish("Idle / not registered", "")
-        finishTeardown(gen)
-    }
-
-    /** Waits until the explicit un-REGISTER (Expires:0) has actually settled,
-     *  then wipes accounts/auth and hard-stops the core. Nothing keeps a
-     *  registration alive between calls. */
-    @Synchronized
-    private fun finishTeardown(gen: Int) {
-        if (gen != connectionGeneration) return
-        val engine = core ?: return
-        val accounts = try { engine.accountList } catch (_: Exception) { null } ?: emptyArray()
-        if (accounts.isEmpty()) {
-            hardStopCore(gen)
+        val engine = core ?: run {
+            publish("Idle / not registered", "")
             return
         }
-        var waiting = false
-        for (account in accounts) {
-            val state = try { account.state } catch (_: Exception) { RegistrationState.None }
-            // pauseRegister() sends REGISTER with Expires:0. Clearing the
-            // account before that transaction settles can cancel it, leaving
-            // the provider convinced the line is still online.
-            try {
-                if (state == RegistrationState.Ok || state == RegistrationState.Refreshing ||
-                    state == RegistrationState.Progress || state == RegistrationState.None) {
-                    account.pauseRegister()
-                }
-            } catch (_: Exception) { }
-            if (state == RegistrationState.Ok || state == RegistrationState.Refreshing ||
-                state == RegistrationState.Progress) waiting = true
-        }
-        if (waiting && teardownAttempts < 24) {
+        // A refresh in flight cannot be un-registered by clearAccounts():
+        // Linphone only sends Expires:0 from the Ok/Failed states. Wait for the
+        // refresh to settle, otherwise the provider keeps the line "online".
+        val refreshing = try {
+            engine.accountList?.any { it.state == RegistrationState.Refreshing } == true
+        } catch (_: Exception) { false }
+        if (refreshing && teardownAttempts < 12) {
             teardownAttempts++
+            publish("Idle / not registered", "")
             mainHandler.postDelayed({
-                if (connectionGeneration == gen) finishTeardown(gen)
-            }, 250L)
+                // If the user redialed, connectForCall() bumped the generation:
+                // this retry is stale and must not clear the new account state.
+                if (connectionGeneration == gen && noLiveCall()) disconnectAfterCall(gen)
+            }, 500L)
             return
         }
         teardownAttempts = 0
-        try { engine.clearAccounts() } catch (_: Exception) { }
-        // Let the un-REGISTER flush over the network, then stop the core so
-        // liblinphone cannot send a later keep-alive/refresh on its own.
-        mainHandler.postDelayed({
-            if (connectionGeneration == gen) hardStopCore(gen)
-        }, 600L)
-    }
-
-    @Synchronized
-    private fun hardStopCore(gen: Int) {
-        if (gen != connectionGeneration) return
-        // Never call core.stop() inside a liblinphone callback thread: it joins
-        // native threads. Move the final stop to the main thread instead.
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { hardStopCore(gen) }
-            return
-        }
-        val engine = core ?: return
-        try { engine.clearAccounts() } catch (_: Exception) { }
-        try { engine.clearAllAuthInfo() } catch (_: Exception) { }
-        try { engine.stop() } catch (_: Exception) { }
-        coreStopped = true
-        registered = false
-        currentAccount = null
-        Log.d("ShtalkSIP", "engine hard-stopped gen=$gen: no accounts, no auth, no transport")
+        try {
+            // Send an explicit REGISTER with Expires:0 while the credentials
+            // are still available, THEN drop the account. Clearing auth first
+            // can make the un-REGISTER fail, leaving the provider convinced the
+            // line is online so incoming calls are never forwarded.
+            engine.accountList?.forEach { account ->
+                try {
+                    if (account.state == RegistrationState.Ok) account.pauseRegister()
+                } catch (_: Exception) { }
+            }
+            engine.clearAccounts()
+        } catch (_: Exception) { }
+        // Auth info is kept in memory (harmless with no accounts) and wiped at
+        // the next initialize(), so it can still authenticate this un-REGISTER.
         publish("Idle / not registered", "")
     }
 
@@ -819,15 +726,8 @@ object LinphoneSipEngine {
             val folder = File(context.getExternalFilesDir(null) ?: context.filesDir, "CallRecordings").apply { mkdirs() }
             val safeTarget=target.replace(Regex("[^A-Za-z0-9+_-]"),"_").take(32).ifBlank{"call"}
             val recordingFile=File(folder, "SIP_${safeTarget}_${System.currentTimeMillis()}.wav")
-            val recordKey=target.filter(Char::isDigit).takeLast(11)
-            val autoRecordDisabled=context.getSharedPreferences("recording_settings",Context.MODE_PRIVATE)
-                .getBoolean("auto_disabled_$recordKey",false)
-            if(!autoRecordDisabled){
-                params.recordFile = recordingFile.absolutePath
-                activeRecordingFile=recordingFile
-            }else{
-                activeRecordingFile=null
-            }
+            params.recordFile = recordingFile.absolutePath
+            activeRecordingFile=recordingFile
             // Arm these BEFORE inviteAddressWithParams(): Linphone can emit its
             // first state synchronously, while activeCall is still null.
             earlyCallState = null
@@ -843,9 +743,7 @@ object LinphoneSipEngine {
             // Each call starts with the Samsung default: auto-route to a
             // connected headset, handset otherwise.
             btUserDisabled = false
-            bluetoothUserSelected = false
             bluetoothRouteActive = false
-            requestedRoute = if (hasConnectedHeadset()) Route.BLUETOOTH else Route.EARPIECE
             speakerEnabled = false
             scoConnected = false
             scoRequestIssued = false
@@ -882,107 +780,31 @@ object LinphoneSipEngine {
         }
     }
 
-    /** Places a second outgoing SIP leg while the first leg is held. */
-    fun startSecondCall(target:String, domain:String):Boolean {
-        val engine=core ?: return false
-        val first=activeCall ?: return false
-        if(secondCall!=null || conferenceActive) return false
-        return try {
-            first.pause()
-            val host=domain.trim().removePrefix("sip:").removePrefix("sips:").substringBefore(';')
-            val uri=if(target.startsWith("sip:",true)||target.startsWith("sips:",true))target else "sip:${target.trim()}@$host"
-            val address=Factory.instance().createAddress(uri) ?: return false
-            val params=engine.createCallParams(null) ?: return false
-            val call=engine.inviteAddressWithParams(address,params) ?: return false
-            secondCall=call
-            activeCall=call
-            callState=Call.State.OutgoingInit
-            notifyControlRefresh()
-            true
-        } catch(_:Exception){ false }
-    }
-    fun hasSecondCall():Boolean = secondCall!=null
-    fun isConferenceActive():Boolean = conferenceActive || try{core?.isInConference==true}catch(_:Exception){false}
-    fun swapCalls():Boolean {
-        val first=activeCall ?: return false
-        val other=secondCall ?: return false
-        return try { first.pause(); other.resume(); activeCall=other; secondCall=first; notifyControlRefresh(); true } catch(_:Exception){false}
-    }
-    fun mergeCalls():Boolean {
-        val engine=core ?: return false
-        if(activeCall==null || secondCall==null)return false
-        return try { val result=engine.addAllToConference(); conferenceActive=result==0; notifyControlRefresh(); conferenceActive } catch(_:Exception){false}
-    }
-
     // Read-only state mirrors so the in-call UI can highlight active controls.
     val isMuted: Boolean get() = try { activeCall?.microphoneMuted == true } catch (_: Exception) { false }
-    // Read the actual live output for the UI. A requested route is not
-    // considered active until Linphone confirms it.
-    val isSpeaker: Boolean get() = speakerEnabled &&
-        try { activeCall?.outputAudioDevice?.type == AudioDevice.Type.Speaker } catch (_: Exception) { false }
+    val isSpeaker: Boolean get() = speakerEnabled
     val isHeld: Boolean get() { val s = activeCall?.state; return s == Call.State.Paused || s == Call.State.PausedByRemote }
     val isBluetooth: Boolean get() = bluetoothRouteActive || try { activeCall?.outputAudioDevice?.type == AudioDevice.Type.Bluetooth } catch (_: Exception) { false }
     /** A connected HFP headset, not merely a paired A2DP speaker. Proximity
      *  routing must stay out of the way while this is true. */
     val isBluetoothConnected: Boolean
-        get() = !btUserDisabled && (headsetConnected || hasConnectedHeadset())
+        get() = !btUserDisabled && (headsetConnected || hasConnectedHeadset() ||
+            communicationDevice(AudioDeviceInfo.TYPE_BLUETOOTH_SCO) != null)
 
-    fun hangup() {
-        // A conference has more legs than active/second; terminateAllCalls()
-        // makes the End button end the whole session, not just the focused leg.
-        try {
-            if (conferenceActive) core?.terminateAllCalls()
-        } catch (_: Exception) { }
-        try { activeCall?.terminate() } catch (_: Exception) { }
-        if(secondCall!=null && secondCall!==activeCall)try{secondCall?.terminate()}catch(_:Exception){}
-    }
+    fun hangup() { try { activeCall?.terminate() } catch (_: Exception) {} }
 
     /** Near to the ear = earpiece; away from the ear = speaker. A connected
      *  Bluetooth headset wins, so proximity never steals audio from it. */
     fun routeForProximity(near: Boolean): Boolean {
-        // Store the reading even before the SIP line is live. A sensor event that
-        // arrives while the call is still connecting must not be lost: once the
-        // call starts, reapplyProximityIfNeeded() puts it on the right device.
-        proximityRouteEnabled = true
-        proximityNear = near
-        if (near) {
-            // Near is always handset earpiece. Suppress automatic HFP
-            // re-selection until the user explicitly taps Bluetooth.
-            synchronized(routeLock) {
-                ++routeGeneration
-                btUserDisabled = true
-                bluetoothUserSelected = false
-                bluetoothRouteActive = false
-                requestedRoute = Route.EARPIECE
-                speakerEnabled = false
-            }
-            if (hasLiveCall()) teardownSco(false, clearCommunicationDevice = false)
-        } else {
-            // Far follows the explicit handset far rule; it must not
-            // automatically jump to a connected Bluetooth device either.
-            synchronized(routeLock) {
-                ++routeGeneration
-                requestedRoute = Route.SPEAKER
-                speakerEnabled = true
-            }
-        }
-        return reapplyProximityIfNeeded()
-    }
-
-    /** Re-apply the last sensor reading when a call becomes live, the call UI is
-     *  reopened, or a Bluetooth headset disappears. A manual speaker tap clears
-     *  proximityRouteEnabled so it cannot be overwritten by a late callback. */
-    fun reapplyProximityIfNeeded(): Boolean {
-        if (!proximityRouteEnabled || !hasLiveCall()) return false
+        if (!hasLiveCall()) return false
         // A connected headset owns the audio for the whole call. Clear any old
         // speaker choice before proximity can be ignored, otherwise a previous
         // speaker tap would keep keepAudioAlive() from ever re-requesting SCO.
-        if (isBluetoothConnected && (!proximityNear || bluetoothUserSelected) && !btUserDisabled) {
+        if (isBluetoothConnected) {
             synchronized(routeLock) {
                 ++routeGeneration
                 speakerEnabled = false
                 btUserDisabled = false
-                requestedRoute = Route.BLUETOOTH
             }
             requestBluetoothRouteWithBurst()
             notifyControlRefresh()
@@ -990,18 +812,15 @@ object LinphoneSipEngine {
         }
         val engine = core ?: return false
         val call = activeCall ?: return false
+        proximityRouteEnabled = true
+        proximityNear = near
         synchronized(routeLock) {
             ++routeGeneration
-            speakerEnabled = !proximityNear
-            btUserDisabled = proximityNear
-            requestedRoute = if (proximityNear) Route.EARPIECE else Route.SPEAKER
+            speakerEnabled = !near
+            btUserDisabled = false
         }
         return try {
-            routeCallToInternal(
-                engine,
-                call,
-                if (proximityNear) AudioDevice.Type.Earpiece else AudioDevice.Type.Speaker
-            )
+            routeCallToInternal(engine, call, if (near) AudioDevice.Type.Earpiece else AudioDevice.Type.Speaker)
             notifyControlRefresh()
             true
         } catch (_: Exception) { false }
@@ -1009,20 +828,9 @@ object LinphoneSipEngine {
 
     /** After a headset disappears, restore the last ear/speaker position. */
     private fun reapplyStoredProximityRoute() {
-        reapplyProximityIfNeeded()
-    }
-
-    /** Repair only a read-back mismatch. Polling must never promote a call to
-     * loudspeaker; it may only restore the last proximity decision. */
-    private fun repairAutomaticRouteIfNeeded() {
-        if (!proximityRouteEnabled || !hasLiveCall()) return
-        val wanted=when {
-            isBluetoothConnected && !btUserDisabled -> AudioDevice.Type.Bluetooth
-            proximityNear -> AudioDevice.Type.Earpiece
-            else -> AudioDevice.Type.Speaker
+        if (proximityRouteEnabled && hasLiveCall() && !isBluetoothConnected) {
+            routeForProximity(proximityNear)
         }
-        val actual=try { activeCall?.outputAudioDevice?.type } catch (_: Exception) { null }
-        if(actual!=wanted) reapplyProximityIfNeeded()
     }
 
     /** All recording flags move together: at call start and in the finalizer. */
@@ -1140,30 +948,28 @@ object LinphoneSipEngine {
         // generation and backs off instead of reinstalling Bluetooth audio.
         val turningOn = synchronized(routeLock) {
             ++routeGeneration
-            // A manual speaker/earpiece choice is authoritative until the next
-            // real proximity transition; late call callbacks must not undo it.
-            proximityRouteEnabled = false
             val next = !speakerEnabled
             speakerEnabled = next
-            requestedRoute = if (next) Route.SPEAKER else Route.EARPIECE
             next
         }
         return try {
             if (!turningOn) {
-                // Turning the speaker off always means the explicit earpiece
-                // route. A stale/connected headset must not silently steal the
-                // route during this user action; Bluetooth can be selected
-                // separately with the Bluetooth control.
-                synchronized(routeLock) { btUserDisabled = true; requestedRoute = Route.EARPIECE }
-                if (bluetoothRouteActive || isBluetooth) teardownSco(false)
-                routeCallToInternal(engine,call,AudioDevice.Type.Earpiece)
+                // Turning the speaker off: hand the call back to a connected
+                // headset if one is present, otherwise to the earpiece.
+                if (headsetConnected || hasConnectedHeadset()) {
+                    synchronized(routeLock) { btUserDisabled = false }
+                    startBluetoothScoForCall()
+                    requestBluetoothRoute()
+                } else {
+                    routeCallToInternal(engine,call,AudioDevice.Type.Earpiece)
+                }
             } else {
                 // Leaving Bluetooth must switch BOTH mic and speaker, and drop
                 // SCO so the headset control never shows active at the same time.
                 if (bluetoothRouteActive || isBluetooth) teardownSco(false)
                 routeCallToInternal(engine,call,AudioDevice.Type.Speaker)
             }
-            isSpeaker
+            speakerEnabled
         }catch(_:Exception){speakerEnabled}
     }
 
@@ -1180,7 +986,6 @@ object LinphoneSipEngine {
      *  output (the old bug) left the far end hearing the headset mic. */
     private fun routeCallToInternal(engine: Core, call: Call?, type: AudioDevice.Type) {
         val gen = routeGeneration
-        requestedRoute = if (type == AudioDevice.Type.Speaker) Route.SPEAKER else Route.EARPIECE
         // Android gives priority to whichever app owns communication audio mode.
         // Setting a communication device without it is silently ignored on many
         // Samsung builds — that is why speaker/earpiece switches did nothing.
@@ -1195,9 +1000,10 @@ object LinphoneSipEngine {
             clearCommunicationDevice()
         }
         try { engine.reloadSoundDevices() } catch (_: Exception) { }
-        // Never substitute another output here. A failed earpiece lookup must
-        // not silently fall through to loudspeaker.
-        val output=engine.audioDevices.firstOrNull{it.type==type} ?: return
+        val output=engine.audioDevices.firstOrNull{it.type==type}
+            ?: engine.audioDevices.firstOrNull{it.type==AudioDevice.Type.Earpiece}
+            ?: engine.audioDevices.firstOrNull{it.type==AudioDevice.Type.Speaker}
+            ?: return
         // A loudspeaker has NO microphone, and a headset we are leaving may
         // still be enumerated. Never hand the mic back to either of them.
         val input=engine.audioDevices.firstOrNull {
@@ -1442,11 +1248,11 @@ object LinphoneSipEngine {
      *  enumerate the Bluetooth sink a beat after SCO_CONNECTED; without the
      *  retry the route silently stays on the earpiece. */
     private fun requestBluetoothRoute() {
-        if (btUserDisabled || (proximityNear && !bluetoothUserSelected) || speakerEnabled || requestedRoute != Route.BLUETOOTH || !hasLiveCall()) return
+        if (btUserDisabled || speakerEnabled || !hasLiveCall()) return
         val gen = routeGeneration
         routeCallToBluetooth()
         mainHandler.postDelayed({
-            if (hasLiveCall() && !btUserDisabled && (!proximityNear || bluetoothUserSelected) && isCurrentRoute(gen, expectSpeaker = false)) routeCallToBluetooth()
+            if (hasLiveCall() && !btUserDisabled && isCurrentRoute(gen, expectSpeaker = false)) routeCallToBluetooth()
         }, 400L)
     }
 
@@ -1454,13 +1260,13 @@ object LinphoneSipEngine {
      *  Samsung often reports HFP "connected" before the SCO sink and Linphone's
      *  Bluetooth devices exist, so a single route attempt can leave no audio. */
     private fun requestBluetoothRouteWithBurst() {
-        if (btUserDisabled || (proximityNear && !bluetoothUserSelected) || speakerEnabled || requestedRoute != Route.BLUETOOTH || !hasLiveCall()) return
+        if (btUserDisabled || speakerEnabled || !hasLiveCall()) return
         val gen = routeGeneration
         requestBluetoothRoute()
         val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         for (delay in longArrayOf(180L, 600L, 1_400L)) {
             mainHandler.postDelayed({
-                if (!hasLiveCall() || btUserDisabled || (proximityNear && !bluetoothUserSelected) || speakerEnabled ||
+                if (!hasLiveCall() || btUserDisabled || speakerEnabled ||
                     !isCurrentRoute(gen, expectSpeaker = false)
                 ) return@postDelayed
                 maybeLegacyScoFallback(am)
@@ -1477,7 +1283,7 @@ object LinphoneSipEngine {
         val gen = routeGeneration
         // A late SCO-CONNECTED broadcast must not override a deliberate speaker
         // switch the user made after the headset came up.
-        if (btUserDisabled || (proximityNear && !bluetoothUserSelected) || !isCurrentRoute(gen, expectSpeaker = false)) return
+        if (btUserDisabled || !isCurrentRoute(gen, expectSpeaker = false)) return
         val btComm = communicationDevice(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
         @Suppress("DEPRECATION")
         val legacyScoOn = try { am.isBluetoothScoOn } catch (_: Exception) { false }
@@ -1626,7 +1432,6 @@ object LinphoneSipEngine {
                     ++routeGeneration
                     btUserDisabled = true
                     speakerEnabled = false
-                    requestedRoute = Route.EARPIECE
                 }
                 teardownSco(false)
                 routeCallToInternal(engine,call,AudioDevice.Type.Earpiece)
@@ -1640,9 +1445,7 @@ object LinphoneSipEngine {
                 synchronized(routeLock) {
                     ++routeGeneration
                     btUserDisabled = false
-                    bluetoothUserSelected = true
                     speakerEnabled = false
-                    requestedRoute = Route.BLUETOOTH
                 }
                 startBluetoothScoForCall()
                 requestBluetoothRoute()
@@ -1661,7 +1464,7 @@ object LinphoneSipEngine {
         // Self-heal the route once per second while a call is live. On Samsung,
         // the HFP proxy callback and SCO broadcasts are both asynchronous and
         // can be missed entirely; a retry loop still converges on the headset.
-        if (hasLiveCall() && !btUserDisabled && !speakerEnabled && !proximityNear) {
+        if (hasLiveCall() && !btUserDisabled && !speakerEnabled) {
             val ctx = appContext ?: return
             connectHeadsetProfile(ctx)
             // Samsung often rejects the first SCO request because HFP has not
@@ -1685,10 +1488,6 @@ object LinphoneSipEngine {
                 setCommunicationDevice(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
             }
         }
-        // Also covers minimized calls with no headset: only a confirmed
-        // output mismatch is repaired, so this cannot spontaneously enable
-        // the loudspeaker.
-        repairAutomaticRouteIfNeeded()
     }
 
     private fun acquireCallAudio() {
@@ -1760,8 +1559,8 @@ object LinphoneSipEngine {
         callWifiLock = null
     }
 
-    /** Firm, tight double pulse for call end/rejected invite, matching the
-     *  compact two-tap completion cue used by modern phone apps. */
+    /** Strong, patterned haptic for incoming/rejected SIP invites and call end.
+     *  The previous 35 ms tick was too soft to feel in a pocket. */
     fun strongHaptic() {
         try {
             val context = appContext ?: return
@@ -1769,8 +1568,8 @@ object LinphoneSipEngine {
                 context.getSystemService(VibratorManager::class.java)?.defaultVibrator
             else @Suppress("DEPRECATION") context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             if (vibrator?.hasVibrator() != true) return
-            val timings = longArrayOf(0L, 52L, 42L, 52L)
-            val amplitudes = intArrayOf(0, 185, 0, 185)
+            val timings = longArrayOf(0, 150, 70, 240, 90, 190)
+            val amplitudes = intArrayOf(0, 255, 0, 255, 0, 255)
             vibrator.vibrate(VibrationEffect.createWaveform(timings, amplitudes, -1))
         } catch (_: Exception) { }
     }
@@ -1782,20 +1581,5 @@ object LinphoneSipEngine {
         lastError = error
         val listener = statusListener ?: return
         mainHandler.post { listener(newStatus, error) }
-    }
-    private fun networkRoute(context:Context):String{
-        val cm=context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps=cm?.getNetworkCapabilities(cm.activeNetwork)
-        return when{
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true->"Wi‑Fi"
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true->"Mobile data"
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)==true->"Ethernet"
-            else->"Offline"
-        }
-    }
-    private fun autoTransport(context:Context):String{
-        val cm=context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps=cm?.getNetworkCapabilities(cm.activeNetwork)
-        return if(caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true)"UDP" else "TCP"
     }
 }

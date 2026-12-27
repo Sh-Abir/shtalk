@@ -41,35 +41,11 @@ import org.json.JSONObject
 import org.linphone.core.Call
 import java.net.HttpURLConnection
 import java.net.URL
-import java.io.File
-import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.HashSet
-import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    private val metadataExecutor=Executors.newSingleThreadExecutor()
-    private val metadataDb by lazy { CallMetadataDbHelper(this) }
-    private fun indexSipCall(number:String, duration:Int) {
-        val stamp=System.currentTimeMillis()
-        metadataExecutor.execute { try { metadataDb.insertCall(number, contactNameFor(number), "SIP", "Outgoing", stamp, duration) } catch(_:Exception) {} }
-    }
-    private fun indexLatestSipRecording(number:String, duration:Int) {
-        metadataExecutor.execute {
-            try {
-                val key=(normalizeSipTarget(number)?:number).filter(Char::isDigit).takeLast(11)
-                val file=listOf(getExternalFilesDir(null),filesDir).map{File(it,"CallRecordings")}.flatMap{it.listFiles()?.toList().orEmpty()}
-                    .filter{it.isFile&&it.name.filter(Char::isDigit).contains(key)}.maxByOrNull{it.lastModified()}
-                if(file!=null) metadataDb.insertRecording(null,number,file.absolutePath,null,duration)
-            } catch(_:Exception) {}
-        }
-    }
     private data class T9Contact(val name:String,val phone:String,val digits:String,val photo:String?)
     private val defaultUpdateManifest="https://amader-net.com/static/downloads/shtalk/update.json"
-    private val githubReleaseApi="https://api.github.com/repos/Sh-Abir/shtalk/releases/latest"
-    private val githubReleasePage="https://github.com/Sh-Abir/shtalk/releases/latest"
-    private val welcomeSeenKey="welcome_seen_v1"
-    private data class ReleaseUpdate(val versionName:String,val versionCode:Int?,val apkUrl:String,val sha256:String?,val notes:String,val source:String)
     private val uiRegular by lazy { Typeface.DEFAULT }
     private val uiMedium by lazy { Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
     // Match Samsung Phone by rendering text with the device font, the same
@@ -77,38 +53,23 @@ class MainActivity : Activity() {
     private val brandTypeface by lazy { Typeface.DEFAULT }
     private var contactsPermissionAsked=false
     private var callLogPermissionAsked=false
-    private var lastHapticCallState:Call.State?=null
     private val contactNameCache=HashMap<String,String?>()
     private val contactPhotoCache=HashMap<String,Uri?>()
-    // One bulk contacts directory replaces the per-row PhoneLookup queries that
-    // used to run on the UI thread while the Recents tab was being built.
-    @Volatile private var contactsDirectoryLoaded=false
-    @Volatile private var contactsDirectoryLoading=false
-    private var contactsDirectory:Map<String,String> = emptyMap()
     private data class ContactEntry(val id:Long,val name:String,val number:String,val photo:String?)
-    private data class ContactsSnapshot(
-        val items:List<ContactEntry>,
-        val favourites:List<Pair<String,String>>,
-        val favouritePhotos:Map<String,String?>,
-        val profileName:String,
-        val profilePhoto:String?
-    )
-    private var contactsSnapshot:ContactsSnapshot?=null
     private var contactEntries:List<ContactEntry> = emptyList()
     private var contactRenderIndex=0
     private var contactRenderLetter=""
     private var contactCard:LinearLayout?=null
     private var appendingContacts=false
     private var contactsLoadGeneration=0
-    private fun googleContactsOnly():Boolean =
-        getSharedPreferences("contact_filters",MODE_PRIVATE).getBoolean("google_only",false)
     private fun navigationInsetPx():Int = if(Build.VERSION.SDK_INT>=30)
         window.decorView.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.navigationBars())?.bottom ?: dp(26)
     else dp(26)
     private fun openAppSettings(){try{startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))}catch(_:Exception){toast("Android settings unavailable")}}
     private fun callHaptic(view:View=window.decorView, accepted:Boolean=true){
-        // Keep user-action feedback crisp and short. Call-state transitions
-        // have their own single pulse, so never stack a heavy waveform here.
+        // View feedback alone is too soft to feel. Add an explicit strong pulse
+        // for call accept/receive/end while keeping the platform confirmation.
+        LinphoneSipEngine.strongHaptic()
         view.performHapticFeedback(if(accepted) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.REJECT,
             HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
     }
@@ -125,19 +86,19 @@ class MainActivity : Activity() {
     // Exact Samsung One UI tokens (values/colors.xml):
     //  basic_token_gray_100 #010102 (primary), gray_50 #848487 (secondary light),
     //  gray_40 #A3A3A7 (secondary dark), sys_background_light #F3F3F5.
-    private val ink get() = if(darkMode) 0xFFFAFAFF.toInt() else 0xFF010102.toInt()
-    private val mutedInk get() = if(darkMode) 0xFF99999E.toInt() else 0xFF848487.toInt()
+    private val ink get() = if(darkMode) Color.rgb(252,252,255) else Color.rgb(1,1,2)
+    private val mutedInk get() = if(darkMode) Color.rgb(163,163,167) else Color.rgb(132,132,135)
     // One UI uses a slightly lifted charcoal for the keypad tab and a true black
     // for the call log / contacts lists (sampled from the Samsung reference).
-    private val page get() = if(!darkMode) { if(tab=="Keypad") 0xFFFCFCFF.toInt() else 0xFFF3F3F5.toInt() } else { if(tab=="Keypad") 0xFF17171A.toInt() else 0xFF000000.toInt() }
-    private val surface get() = if(darkMode) 0xFF17171A.toInt() else 0xFFFCFCFF.toInt()
-    private val softSurface get() = if(darkMode) 0xFF2D2D30.toInt() else 0xFFF3F3F5.toInt()
+    private val page get() = if(!darkMode) Color.rgb(243,243,245) else if(tab=="Keypad") Color.rgb(23,23,26) else Color.rgb(1,1,2)
+    private val surface get() = if(darkMode) Color.rgb(23,23,26) else Color.WHITE
+    private val softSurface get() = if(darkMode) Color.rgb(42,42,48) else Color.rgb(242,247,252)
     // Samsung One UI list divider: #e4e4e7 light / #3a3a3d dark (sesl_list_divider_color).
-    private val divider get() = if(darkMode) 0xFF3A3A3D.toInt() else 0xFFE4E4E7.toInt()
+    private val divider get() = if(darkMode) Color.rgb(58,58,61) else Color.rgb(228,228,231)
     // calllog_list_missedcall_nametext = #e93b0c (values/colors.xml:222).
-    private val missedInk get() = 0xFFE93B0C.toInt()
+    private val missedInk get() = Color.rgb(233,59,12)
     private val blue = Color.rgb(56, 122, 255)
-    private val accent get() = if(darkMode) 0xFF11A85F.toInt() else 0xFF009F50.toInt()
+    private val accent get() = if(darkMode) Color.rgb(17,168,95) else Color.rgb(31,177,91)
     // Samsung InCallUI tokens (values/colors.xml): basic_token_green_50/20 and
     // basic_token_red_50. Used for the SIP in-call control states and End Call.
     private val callActive get() = if(darkMode) Color.rgb(90,224,160) else Color.rgb(17,168,95)
@@ -162,8 +123,6 @@ class MainActivity : Activity() {
     private var clipboardListenerAttached=false
     private var settingsDraft:Triple<String,String,String>?=null
     private val recordingTreeRequestCode=470
-    private val ringtoneRequestCode=471
-    private var pendingRingtoneContactId:Long?=null
     private var balancePortalWebView:android.webkit.WebView?=null
     private var balanceFetchWebView:android.webkit.WebView?=null
     // Hidden WebViews outlive the screen that created them. Each callback must
@@ -212,11 +171,6 @@ class MainActivity : Activity() {
     private var sipStatusView: TextView? = null
     private var mainSipStatusView: TextView? = null
     private var mainVisible = true
-    private var welcomeOpen = false
-    @Volatile private var updateCheckInProgress = false
-    @Volatile private var updateDownloadInProgress = false
-    private var updateProgressDialog: android.app.ProgressDialog? = null
-    private val updateHandler = Handler(Looper.getMainLooper())
     private var swipeStartX = 0f
     private var swipeStartY = 0f
     private var swipeConsumed = false
@@ -243,9 +197,6 @@ class MainActivity : Activity() {
     // Explicit screen state: mainVisible alone cannot distinguish the in-call
     // screen from SIP settings/detail screens.
     private var inSipCallScreen = false
-    // True while the caller screen draws a full-bleed contact photo; light text
-    // and translucent controls are then used.
-    private var callScreenPhotoBackdrop = false
     // Add Contact is a nested screen; remember where it was opened from.
     private var addContactReturnTab: String? = null
     // A call-end callback must not yank the user back to Main if they have
@@ -304,12 +255,7 @@ class MainActivity : Activity() {
     private val callLogVisibleEntries=linkedMapOf<String,Triple<String,Long,Boolean>>()
     private var contactsBodyCache:LinearLayout?=null
     private var recentsBodyCache:LinearLayout?=null
-    // Keep already-rendered tab roots alive. Rebuilding the complete header,
-    // ScrollView and navigation pill on every tab tap caused a visible pause
-    // even when the list body itself was cached.
-    private val screenRootCache=HashMap<String,FrameLayout>()
     private var keypadCollapsed=false
-    private fun oneHandModeEnabled():Boolean=getSharedPreferences("dialer_feedback",MODE_PRIVATE).getBoolean("one_hand",false)
     private var bottomNavView:View?=null
     private var overflowAnchor:View?=null
     private var addContactAction:View?=null
@@ -318,44 +264,26 @@ class MainActivity : Activity() {
     private var proximitySensor: Sensor? = null
     private var proximityWakeLock: PowerManager.WakeLock? = null
     private var lastProximityNear: Boolean? = null
-    private val refreshHandler=Handler(Looper.getMainLooper())
-    private val refreshIdleRunnable=Runnable{requestInteractiveRefresh(false)}
-    private var interactiveRefreshState:Boolean?=null
-    /** Let the system use adaptive low refresh while idle, and request the
-     * device-supported high mode (capped at 120Hz) during interaction. */
-    private fun requestInteractiveRefresh(interactive:Boolean){
-        if(Build.VERSION.SDK_INT<31)return
-        if(interactiveRefreshState==interactive)return
-        try{
-            val maxHz=windowManager.defaultDisplay.supportedModes.maxOfOrNull{it.refreshRate}?.coerceAtMost(120f)?:0f
-            if(maxHz<=0f)return
-            window.attributes=window.attributes.apply{preferredRefreshRate=if(interactive)maxHz else 0f}
-            interactiveRefreshState=interactive
-        }catch(_:Exception){}
-    }
     private val proximityListener=object:SensorEventListener{
         override fun onSensorChanged(event:SensorEvent){
             if(event.sensor.type!=Sensor.TYPE_PROXIMITY)return
             // Binary Samsung sensors report 0f (near) / 5f (far); analogue
             // sensors report distance in centimetres. Only a transition should
             // repaint the call controls, not every tiny reading.
-            // Binary Samsung sensors report maxRange (far) / 0 (near). A small
-            // guard keeps floating noise at "far" from looking like "near".
-            val maxRange=proximitySensor?.maximumRange ?: 5f
-            val threshold=(maxRange-0.25f).coerceAtLeast(0.1f)
+            val threshold=minOf(proximitySensor?.maximumRange ?: 5f, 5f)
             val near=event.values[0]<threshold
             try{
-                if(near){if(proximityWakeLock?.isHeld!=true)proximityWakeLock?.acquire()}
+                if(near){if(proximityWakeLock?.isHeld!=true)proximityWakeLock?.acquire(10*60*1000L)}
                 else if(proximityWakeLock?.isHeld==true)proximityWakeLock?.release()
             }catch(_:Exception){}
             if(lastProximityNear==near)return
             lastProximityNear=near
             // Earpiece near the ear, speaker as soon as the phone is pulled
-            // away. Keep routing while a minimized call is live too; a connected
-            // Bluetooth headset is handled inside the engine and always wins.
-            if(LinphoneSipEngine.hasLiveCall()){
+            // away. A connected Bluetooth headset is handled inside the engine
+            // and always wins.
+            if(inSipCallScreen&&LinphoneSipEngine.hasLiveCall()){
                 LinphoneSipEngine.routeForProximity(near)
-                if(inSipCallScreen)sipControlRefresh?.invoke()
+                sipControlRefresh?.invoke()
             }
         }
         override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int){}
@@ -363,7 +291,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        CrashLogStore.install(this)
         // Inline search needs the keyboard on demand; the old ALWAYS_HIDDEN flag
         // made the field focusable but never showed the IME.
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
@@ -394,21 +321,10 @@ class MainActivity : Activity() {
         Thread {
             try { contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,arrayOf(ContactsContract.CommonDataKinds.Phone.CONTACT_ID),null,null,null)?.close() } catch(_:Exception) {}
             try { contentResolver.query(CallLog.Calls.CONTENT_URI,arrayOf(CallLog.Calls.DATE),null,null,CallLog.Calls.DATE+" DESC")?.close() } catch(_:Exception) {}
-            // Warm the CallLog provider off the UI thread. The first Recents
-            // render otherwise pays the provider/database cold-start cost on
-            // the tap itself, which is perceived as a frozen tab switch.
-            try { contentResolver.query(CallLog.Calls.CONTENT_URI,arrayOf(CallLog.Calls.NUMBER,CallLog.Calls.DATE,CallLog.Calls.TYPE),null,null,CallLog.Calls.DATE+" DESC")?.use{while(it.moveToNext()){} } } catch(_:Exception) {}
         }.start()
         // Deliberately NO SIP registration at startup: an idle Shtalk must stay
         // offline so the provider forwards incoming calls to the mobile number.
-        val welcomeNeeded = !getSharedPreferences("ui",MODE_PRIVATE).getBoolean(welcomeSeenKey,false) &&
-            callLinkOnCreate==null &&
-            !(inSipCallScreen && callTarget.isNotBlank())
-        if(welcomeNeeded) showWelcome()
-        else {
-            showMain()
-            scheduleAutomaticUpdateCheck(2500L)
-        }
+        showMain()
         // Rotation during a call: the engine is process-wide, so reopen the
         // call UI and reattach its callbacks instead of showing the dialpad.
         if(inSipCallScreen && callTarget.isNotBlank() &&
@@ -418,23 +334,6 @@ class MainActivity : Activity() {
         // Only after the base screen exists: a SIP link replaces it with the
         // in-call UI instead of being overwritten by showMain().
         callLinkOnCreate?.let { handleCallLink(it) }
-    }
-
-    /** Bind hardware volume keys to the communication stream while a SIP call
-     * is live.  Without this, Samsung devices can adjust media/ringtone volume
-     * instead of the call audio depending on the last focused surface. */
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (event.action == android.view.KeyEvent.ACTION_DOWN &&
-            (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) &&
-            LinphoneSipEngine.hasLiveCall()) {
-            val direction = if (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP)
-                android.media.AudioManager.ADJUST_RAISE else android.media.AudioManager.ADJUST_LOWER
-            (getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.adjustStreamVolume(
-                android.media.AudioManager.STREAM_VOICE_CALL, direction, android.media.AudioManager.FLAG_SHOW_UI
-            )
-            return true
-        }
-        return super.dispatchKeyEvent(event)
     }
     /** A second call link must not create a stacked Activity (launchMode is
      *  singleTop). Handle it in place and consume it like onCreate does. */
@@ -453,7 +352,6 @@ class MainActivity : Activity() {
      *  service owns the call pill independently of this Activity. */
     private fun leaveSipCallScreen() {
         inSipCallScreen=false
-        callScreenPhotoBackdrop=false
         // A nested screen opened during dialling must not outlive the call
         // screen, otherwise Back returns there instead of minimizing the call.
         addContactReturnTab=null
@@ -464,9 +362,7 @@ class MainActivity : Activity() {
         inCallBalanceRequestToken++
         inCallBalanceView=null
         callUiHandler.removeCallbacksAndMessages(null)
-        // A minimized call must keep sensing proximity for automatic earpiece /
-        // speaker routing. Release only when the call is actually over.
-        if(!LinphoneSipEngine.hasLiveCall())releaseProximity()
+        releaseProximity()
     }
     private fun releaseProximity() {
         try { proximityManager?.unregisterListener(proximityListener) } catch (_: Exception) {}
@@ -480,7 +376,6 @@ class MainActivity : Activity() {
         hideDialKeyboard()
         navigationToken++
         if(appMenuPopup!=null){appMenuPopup?.dismiss();return}
-        if(welcomeOpen){finishWelcome();return}
         if(balancePortalWebView!=null){
             val web=balancePortalWebView
             if(web?.canGoBack()==true)web.goBack() else closeBalancePortal()
@@ -517,9 +412,6 @@ class MainActivity : Activity() {
     }
     override fun dispatchTouchEvent(event: android.view.MotionEvent):Boolean {
         if(event.action==android.view.MotionEvent.ACTION_DOWN){
-            requestInteractiveRefresh(true)
-            refreshHandler.removeCallbacks(refreshIdleRunnable)
-            refreshHandler.postDelayed(refreshIdleRunnable,900L)
             swipeStartX=event.x;swipeStartY=event.y;swipeConsumed=false
             // Structural check: focus can be lost for many reasons, but a drag
             // that starts inside the search header is still a caret/text drag.
@@ -582,9 +474,8 @@ class MainActivity : Activity() {
     }
     /** Delegate long-press recognition to Android so a held key consumes the
      *  gesture instead of also inserting its digit on release. */
-    private fun attachStillLongPress(view:View, targetContent: View = view, action:()->Unit){
+    private fun attachStillLongPress(view:View,action:()->Unit){
         view.setOnLongClickListener{action();true}
-        applySamsungTap(view, targetContent)
     }
     private fun rounded(color: Int, radius: Int = 24): GradientDrawable = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun roundedGradient(colors: IntArray, radius: Int = 24): GradientDrawable = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply { cornerRadius = dp(radius).toFloat() }
@@ -597,40 +488,10 @@ class MainActivity : Activity() {
     private val samsungSwipeInterpolator by lazy {
         android.view.animation.PathInterpolator(android.graphics.Path().apply {
             moveTo(0f, 0f)
-            cubicTo(0.33f, 0f, 0.2f, 1f, 1f, 1f)
+            cubicTo(0.22f, 0.25f, 0f, 1f, 1f, 1f)
         })
     }
-    
-    // Original applySamsungTap scaled the whole view.
-    // Samsung ONLY scales the content (texts/icons) inside the button, NOT the bounds/ripple.
-    // We pass targetContent as the view to scale.
-    @android.annotation.SuppressLint("ClickableViewAccessibility")
-    private fun applySamsungTap(view: View, targetContent: View = view) {
-        view.setOnTouchListener { _, event ->
-            when (event.action) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    targetContent.animate().cancel()
-                    targetContent.animate().scaleX(0.75f).scaleY(0.75f).setDuration(50).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator()).start()
-                }
-                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
-                    targetContent.animate().cancel()
-                    targetContent.animate().scaleX(1f).scaleY(1f).setDuration(350).setInterpolator(samsungSwipeInterpolator).start()
-                }
-            }
-            false
-        }
-    }
-
-    private fun enter(view:View, fromX:Float=0f, delay:Long=0L){
-        view.animate().cancel()
-        if (fromX != 0f) {
-            view.translationX = fromX * 150f
-            // We ONLY translate, we DO NOT change alpha here to prevent screen flashing.
-            view.animate().translationX(0f).setDuration(180).setInterpolator(samsungSwipeInterpolator).setStartDelay(delay).start()
-        } else {
-            view.alpha=1f;view.translationX=0f;view.translationY=0f
-        }
-    }
+    private fun enter(view:View, fromX:Float=0f, delay:Long=0L){view.alpha=1f;view.translationX=0f;view.translationY=0f}
     private fun animateRows(container:LinearLayout){for(i in 0 until minOf(container.childCount,24)){val child=container.getChildAt(i);child.alpha=1f;child.translationX=0f;child.translationY=0f}}
     /** Short fade + slide so an expanded card settles in instead of snapping. */
     private fun animateCardReveal(view:View){
@@ -644,43 +505,29 @@ class MainActivity : Activity() {
         this.text = text; textSize = sp(size); setTextColor(color); gravity = Gravity.CENTER; includeFontPadding=false
         setTypeface(if(bold)uiMedium else uiRegular)
     }
-    /** Samsung dialpad sizes come from dp dimens (43dp digits, 33dp keys,
-     *  12dp letters), so the keypad ignores the system font scale exactly
-     *  like the stock dialer. */
-    private fun dpLabel(text: String, size: Float, color: Int = ink, bold: Boolean = false): TextView =
-        label(text, 0f, color, bold).apply {
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, size * screenScale)
-        }
     private fun button(text: String, color: Int, textColor: Int = Color.WHITE, click: () -> Unit): TextView = label(text, 15f, textColor, true).apply {
         val base=rounded(color,16); if(color!=Color.TRANSPARENT)base.setStroke(dp(1),if(darkMode)0x445B6570 else 0x223A4854)
-        background = RippleDrawable(ColorStateList.valueOf(if(darkMode) 0x29FFFFFF else 0x1A000000),base,rounded(0xFFFFFFFF.toInt(),16))
-        setPadding(dp(14), dp(10), dp(14), dp(10)); minimumHeight=dp(50); elevation=dp(1).toFloat(); isClickable = true; isFocusable=true
-        setOnClickListener { click() }
-        applySamsungTap(this)
+        background = RippleDrawable(ColorStateList.valueOf(if(textColor==Color.WHITE)0x33FFFFFF else 0x22000000),base,rounded(0xFFFFFFFF.toInt(),16))
+        setPadding(dp(14), dp(10), dp(14), dp(10)); minimumHeight=dp(50); elevation=dp(1).toFloat(); isClickable = true; isFocusable=true; setOnClickListener { press(this,click) }
     }
     private fun row(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; weightSum = 3f }
 
     /** Samsung's expanded call/contact quick-action bar: icon + label, no card. */
     private fun samsungQuickActions(actions:List<Triple<Int,String,Int>>,onAction:(String)->Unit):LinearLayout{
         val bar=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER;setPadding(0,dp(6),0,dp(6));setBackgroundColor(Color.TRANSPARENT)}
-        // Equal weights keep the actions aligned. Five actions (Call,
-        // WhatsApp, Message, Video call, Call history) stay on one row; the
-        // discs shrink slightly so no label is clipped on 360dp screens.
-        val visible=actions.take(5)
-        val compact=visible.size>=5
-        val disc=if(compact)dp(46) else dp(52)
-        val inner=if(compact)dp(10) else dp(12)
-        visible.forEach{(icon,title,tint)->
+        // Equal weights keep the four actions aligned and never overflow on
+        // narrower screens (Samsung uses a weighted action bar too).
+        actions.take(4).forEach{(icon,title,tint)->
             bar.addView(LinearLayout(this).apply{
                 orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
                 isClickable=true;isFocusable=true;contentDescription=title
                 setOnClickListener{onAction(title)}
                 addView(ImageView(this@MainActivity).apply{
                     setImageResource(icon);imageTintList=ColorStateList.valueOf(tint)
-                    scaleType=ImageView.ScaleType.CENTER_INSIDE;setPadding(inner,inner,inner,inner)
+                    scaleType=ImageView.ScaleType.CENTER_INSIDE;setPadding(dp(12),dp(12),dp(12),dp(12))
                     background=rounded(if(darkMode)0xff252528.toInt() else 0xffe9e9ec.toInt(),40)
-                },LinearLayout.LayoutParams(disc,disc))
-                addView(label(title,if(compact)11f else 12f,if(darkMode)0xffcfcfd2.toInt() else 0xff5a5a5e.toInt(),false).apply{setPadding(0,dp(4),0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END},LinearLayout.LayoutParams(-1,dp(24)))
+                },LinearLayout.LayoutParams(dp(52),dp(52)))
+                addView(label(title,12f,if(darkMode)0xffcfcfd2.toInt() else 0xff5a5a5e.toInt(),false).apply{setPadding(0,dp(4),0,0);maxLines=1},LinearLayout.LayoutParams(-1,dp(24)))
             },LinearLayout.LayoutParams(0,dp(86),1f))
         }
         return bar
@@ -699,7 +546,7 @@ class MainActivity : Activity() {
             input.setSelection(start.coerceAtMost(value.length),end.coerceAtMost(value.length))
             syncingNumberInput=false
         }
-        input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, when(number.length){0->43f;in 1..12->43f;in 13..16->36f;else->30f} * screenScale)
+        input.textSize=when(number.length){0->sp(34f);in 1..8->sp(34f);in 9..12->sp(28f);else->sp(24f)}
         refreshPasteSuggestion()
         // Samsung hides the floating tab pill as soon as a number is entered,
         // which also frees the space the call button needs.
@@ -987,18 +834,6 @@ class MainActivity : Activity() {
         recentsBodyCache=null;renderedScreenKey=""
         if(mainVisible&&tab=="Recents"&&recentsPage=="Call Recordings")showMain()
     }
-    private fun recordingsForNumber(number:String):List<java.io.File>{
-        val digits=number.filter(Char::isDigit)
-        if(digits.isBlank())return emptyList()
-        return listOf(java.io.File(getExternalFilesDir(null),"CallRecordings"),java.io.File(filesDir,"CallRecordings"))
-            .flatMap{it.listFiles()?.filter{f->f.isFile&&f.extension.lowercase() in setOf("m4a","3gp","wav","mp3")&&f.name.filter(Char::isDigit).contains(digits)}.orEmpty()}
-    }
-    private fun openHistoryRecordings(number:String){
-        if(recordingsForNumber(number).isEmpty()){toast("No recording for this call");return}
-        recordingSearchQuery=number
-        recentsPage="Call Recordings"
-        showMain()
-    }
 
     private fun chooseRecordingFolder(){
         try{
@@ -1013,13 +848,6 @@ class MainActivity : Activity() {
     @Deprecated("Uses the system document-tree picker for a persistable folder grant")
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data)
-        if(requestCode==ringtoneRequestCode&&resultCode==RESULT_OK){
-            val id=pendingRingtoneContactId
-            val uri=data?.getParcelableExtra<Uri>(android.media.RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
-            pendingRingtoneContactId=null
-            if(id!=null)try{contentResolver.update(ContactsContract.Contacts.CONTENT_URI,ContentValues().apply{put(ContactsContract.Contacts.CUSTOM_RINGTONE,uri?.toString())},"${ContactsContract.Contacts._ID}=?",arrayOf(id.toString()));toast("Contact ringtone saved")}catch(_:Exception){toast("Could not save contact ringtone")}
-            return
-        }
         if(requestCode!=recordingTreeRequestCode||resultCode!=RESULT_OK)return
         val uri=data?.data?:return
         val flags=(data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
@@ -1036,168 +864,13 @@ class MainActivity : Activity() {
         input.setText(value)
         input.setSelection(value.length)
         syncingNumberInput=false
-        input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, when(value.length){0->43f;in 1..12->43f;in 13..16->36f;else->30f} * screenScale)
+        input.textSize=when(value.length){0->sp(34f);in 1..8->sp(34f);in 9..12->sp(28f);else->sp(24f)}
         keypadDeleteView?.visibility=View.VISIBLE
         keypadT9View?.let{showT9Matches(it)}
         updateNumberInput()
         toast("Number pasted")
     }
 
-    /** First-run and re-openable welcome screen. Samsung-style soft surfaces,
-     *  one-touch entry into the dialer, and a real tappable developer credit. */
-    private fun showWelcome() {
-        welcomeOpen=true
-        mainVisible=false
-        hideDialKeyboard()
-        navigationToken++
-        appMenuPopup?.dismiss()
-        window.statusBarColor=page
-        window.navigationBarColor=page
-        window.decorView.systemUiVisibility=if(darkMode) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        val root=FrameLayout(this).apply{
-            setBackgroundColor(page)
-            setPadding(0,statusInsetPx()+dp(10),0,(navigationInsetPx()-dp(6)).coerceAtLeast(dp(12)))
-            setOnApplyWindowInsetsListener{view,insets->
-                view.setPadding(0,
-                    insets.getInsets(android.view.WindowInsets.Type.statusBars()).top+dp(10),
-                    0,
-                    (insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom-dp(6)).coerceAtLeast(dp(12)))
-                insets
-            }
-        }
-        // Ambient One UI glows sit behind the content, never over the text.
-        root.addView(View(this).apply{
-            background=rounded(if(darkMode)0xff123a2c.toInt() else 0xffd8f3e5.toInt(),160)
-            alpha=0.55f
-        },FrameLayout.LayoutParams(dp(240),dp(240)).apply{gravity=Gravity.TOP or Gravity.START;leftMargin=-dp(80);topMargin=-dp(70)})
-        root.addView(View(this).apply{
-            background=rounded(if(darkMode)0xff12315c.toInt() else 0xffdceaff.toInt(),160)
-            alpha=0.5f
-        },FrameLayout.LayoutParams(dp(260),dp(260)).apply{gravity=Gravity.TOP or Gravity.END;rightMargin=-dp(90);topMargin=dp(30)})
-        val content=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL
-            gravity=Gravity.CENTER_HORIZONTAL
-            setPadding(dp(22),dp(10),dp(22),dp(4))
-        }
-        val mark=FrameLayout(this).apply{
-            background=rounded(if(darkMode)0xff17171a.toInt() else 0xffffffff.toInt(),30)
-            elevation=dp(10).toFloat()
-        }
-        mark.addView(ImageView(this).apply{
-            setImageResource(R.drawable.ic_launcher_foreground)
-            scaleType=ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(10),dp(10),dp(10),dp(10))
-        },FrameLayout.LayoutParams(dp(92),dp(92)))
-        content.addView(mark,LinearLayout.LayoutParams(dp(104),dp(104)).apply{bottomMargin=dp(24)})
-        content.addView(label("BANGLADESHI SIP DIALER",11f,accent,true).apply{
-            typeface=brandTypeface
-            setPadding(dp(10),dp(5),dp(10),dp(5))
-            background=rounded(if(darkMode)0xff17352a.toInt() else 0xffe5f6ec.toInt(),12)
-        },LinearLayout.LayoutParams(-2,-2).apply{bottomMargin=dp(12)})
-        content.addView(label("ShTalk",36f,ink,true).apply{typeface=brandTypeface},LinearLayout.LayoutParams(-2,-2).apply{bottomMargin=dp(8)})
-        content.addView(label("Not a native dialer — a Bangladeshi SIP\ndialer mobile app, inspired by Samsung One UI.",15f,mutedInk).apply{
-            setLineSpacing(0f,1.12f)
-            setPadding(dp(12),0,dp(12),0)
-        },LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
-        content.addView(label("বাংলাদেশের জন্য তৈরি · স্যামসাং ওয়ান UI দ্বারা অনুপ্রাণিত",12.5f,mutedInk).apply{
-            setPadding(dp(14),0,dp(14),0)
-        },LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(22)})
-        val features=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_HORIZONTAL}
-        fun featureChip(title:String,subtitle:String,iconRes:Int){
-            val chip=LinearLayout(this).apply{
-                orientation=LinearLayout.HORIZONTAL
-                gravity=Gravity.CENTER_VERTICAL
-                background=rounded(if(darkMode)0xff17171b.toInt() else 0xffffffff.toInt(),18)
-                elevation=dp(3).toFloat()
-                setPadding(dp(13),dp(10),dp(16),dp(10))
-            }
-            chip.addView(ImageView(this).apply{
-                setImageResource(iconRes)
-                setColorFilter(accent)
-                scaleType=ImageView.ScaleType.CENTER_INSIDE
-            },LinearLayout.LayoutParams(dp(26),dp(26)).apply{rightMargin=dp(12)})
-            val text=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.START}
-            text.addView(label(title,13.5f,ink,true).apply{gravity=Gravity.START},LinearLayout.LayoutParams(-2,-2))
-            text.addView(label(subtitle,11f,mutedInk).apply{gravity=Gravity.START},LinearLayout.LayoutParams(-2,-2).apply{topMargin=dp(2)})
-            chip.addView(text,LinearLayout.LayoutParams(0,-2,1f))
-            features.addView(chip,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(9)})
-        }
-        featureChip("SIM + SIP কল","দুটো রুট, এক অ্যাপে",R.drawable.contacts_drawer_ic_sim)
-        featureChip("কল রেকর্ডিং","গুরুত্বপূর্ণ কল সংরক্ষণ",R.drawable.ic_call_record)
-        featureChip("Samsung One UI","পরিচিত কন্ট্রোল ও লেআউট",R.drawable.ic_nav_keypad)
-        content.addView(features,LinearLayout.LayoutParams(-1,-2))
-        content.addView(Space(this),LinearLayout.LayoutParams(1,0,1f))
-        content.addView(button("Get started",accent,Color.WHITE){finishWelcome()}.apply{
-            width=dp(220)
-            textSize=sp(17f)
-            typeface=brandTypeface
-        },LinearLayout.LayoutParams(dp(220),dp(54)).apply{bottomMargin=dp(18)})
-        val credit=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER}
-        credit.addView(label("Developed by Shabir Banik",12f,mutedInk),LinearLayout.LayoutParams(-2,-2))
-        credit.addView(label("facebook.com/shabirbanik",13f,blue,true).apply{
-            setPaintFlags(android.graphics.Paint.UNDERLINE_TEXT_FLAG)
-            isClickable=true
-            isFocusable=true
-            contentDescription="Open developer Facebook page"
-            setOnClickListener{openDeveloperLink()}
-            setPadding(dp(6),dp(6),dp(6),dp(6))
-        },LinearLayout.LayoutParams(-2,-2).apply{topMargin=dp(2)})
-        content.addView(credit)
-        root.addView(content,FrameLayout.LayoutParams(-1,-1))
-        setContentView(root)
-    }
-    private fun finishWelcome(){
-        if(!welcomeOpen)return
-        welcomeOpen=false
-        getSharedPreferences("ui",MODE_PRIVATE).edit().putBoolean(welcomeSeenKey,true).apply()
-        renderedScreenKey=""
-        showMain()
-        scheduleAutomaticUpdateCheck(1800L)
-    }
-    private fun openDeveloperLink(){
-        val intent=Intent(Intent.ACTION_VIEW,Uri.parse("https://facebook.com/shabirbanik"))
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try{startActivity(intent)}catch(_:Exception){toast("Could not open browser")}
-    }
-
-    /** Search updates the visible list in place. The header, search field and
-     *  IME stay attached, so typing never rebuilds the whole screen. */
-    private fun applySearchQuery(newQuery:String){
-        queryText=newQuery
-        // Mark the cached root stale; the current root stays on screen and only
-        // its body is refreshed.
-        renderedScreenKey=""
-        when(tab){
-            "Contacts"->{
-                val current=body
-                current.removeAllViews()
-                contactsBodyCache=current
-                showContactsContent()
-            }
-            "Recents"->{
-                val current=body
-                current.removeAllViews()
-                recentsBodyCache=current
-                showRecentsContent()
-            }
-        }
-        // A search that shortens the list while the user was scrolled far down
-        // must not leave them staring at empty space below the new rows.
-        var parent:android.view.ViewParent?=body.parent
-        while(parent is android.view.ViewGroup && parent !is ScrollView) parent=parent.parent
-        (parent as? ScrollView)?.scrollTo(0,0)
-    }
-    private fun rememberSearchQuery(value:String){
-        val q=value.trim();if(q.isBlank())return
-        val prefs=getSharedPreferences("search_history",MODE_PRIVATE);val old=prefs.getStringSet("items",emptySet()).orEmpty().toMutableList()
-        old.remove(q);old.add(0,q);prefs.edit().putStringSet("items",old.take(12).toSet()).apply()
-    }
-    private fun showSearchHistory(field:EditText){
-        val items=getSharedPreferences("search_history",MODE_PRIVATE).getStringSet("items",emptySet()).orEmpty().toList()
-        if(items.isEmpty()){toast("No recent searches");return}
-        android.app.AlertDialog.Builder(this).setTitle("Recent searches").setItems(items.toTypedArray()){_,which->field.setText(items[which]);field.setSelection(field.text?.length?:0)}
-            .setNeutralButton("Clear"){_,_->getSharedPreferences("search_history",MODE_PRIVATE).edit().remove("items").apply()}.setNegativeButton("Close",null).show().also{styleHistoryDialog(it)}
-    }
     private fun showMain() {
         mainVisible=true
         contactDetailOpen=false
@@ -1218,18 +891,6 @@ class MainActivity : Activity() {
         }
         if(!searchOpen)searchEditText=null
         val screenKey="$tab|$recentsPage|$queryText|$callFilter|$keypadCollapsed|$darkMode|$expandedRecentKey|$expandedContactKey|$searchOpen|$callLogSelectMode|${selectedCallLogs.size}"
-        // An empty rendered key is the existing invalidation signal used by
-        // contact/call-log/theme updates. Do not reuse an old root after one
-        // of those updates.
-        if(renderedScreenKey.isEmpty())screenRootCache.clear()
-        screenRootCache[screenKey]?.let{cached->
-            mainRootView=cached
-            body=cached.findViewWithTag("screenBody") ?: body
-            bottomNavView=cached.findViewWithTag("bottomNav")
-            renderedScreenKey=screenKey
-            setContentView(cached)
-            return
-        }
         // Recreate the keypad after returning from a details/call screen.  A
         // reused ScrollView can retain its previous scroll offset, making the
         // dial pad appear to jump upward when Back is pressed.
@@ -1238,8 +899,6 @@ class MainActivity : Activity() {
         renderedScreenKey=screenKey
         val dark=darkMode
         window.statusBarColor=page;window.navigationBarColor=page
-        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(page))
-        window.decorView.setBackgroundColor(page)
         window.decorView.systemUiVisibility=if(dark)0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         // Reserve the real system-bar insets instead of a fixed guess. This is
         // what keeps the bottom pill and keypad action row above the gesture
@@ -1250,7 +909,6 @@ class MainActivity : Activity() {
         // solid black strip for the pill, so nothing existed behind it. Use a
         // FrameLayout so the pill can overlay the list instead.
         val root = FrameLayout(this).apply { setBackgroundColor(page) }
-        if(oneHandModeEnabled()){root.pivotX=0f;root.post{root.scaleX=.88f;root.translationX=root.width*.06f}}
         mainRootView=root
         root.setPadding(0, statusInsetPx()+dp(8), 0, (navigationInsetPx()-dp(6)).coerceAtLeast(dp(8)))
         root.setOnApplyWindowInsetsListener { view, insets ->
@@ -1316,18 +974,23 @@ class MainActivity : Activity() {
                     override fun onTextChanged(s: CharSequence?,start:Int,before:Int,count:Int){}
                     override fun afterTextChanged(s: android.text.Editable?){
                         queryText=s?.toString().orEmpty()
-                        if(queryText.isNotBlank())rememberSearchQuery(queryText)
                         pendingSearchRefresh?.let{searchHandler.removeCallbacks(it)}
-                        // Rebuild only the result list. Recreating the whole
-                        // root also recreated this EditText (and the IME), which
-                        // was the freeze felt while typing a search query.
-                        val refresh=Runnable{applySearchQuery(queryText)}
+                        val sel=this@apply.selectionStart.coerceAtLeast(0)
+                        val refresh=Runnable{
+                            recentsBodyCache=null;contactsBodyCache=null
+                            renderedScreenKey="";showMain()
+                            searchEditText?.let{f->
+                                f.requestFocus()
+                                f.setSelection(sel.coerceAtMost(f.text?.length ?: 0))
+                                getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                                    ?.showSoftInput(f,0)
+                            }
+                        }
                         pendingSearchRefresh=refresh
-                        searchHandler.postDelayed(refresh,220L)
+                        searchHandler.postDelayed(refresh,160L)
                     }
                 })
             }
-            field.setOnLongClickListener{showSearchHistory(field);true}
             searchEditText=field
             searchBarView=bar
             bar.addView(field,LinearLayout.LayoutParams(0,dp(48),1f))
@@ -1340,20 +1003,7 @@ class MainActivity : Activity() {
             },LinearLayout.LayoutParams(dp(42),dp(48)))
             head.addView(bar,LinearLayout.LayoutParams(-1,dp(56)).apply{topMargin=if(tab=="Recents")dp(8) else dp(3)})
         }else if(tab=="Recents"){
-            if(recentsPage=="Call Recordings"){
-                // Samsung opens call recordings as a sub-page with its own
-                // compact back toolbar instead of the big Recents header.
-                val bar=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(8),0,dp(17),0)}
-                bar.addView(ImageButton(this).apply{
-                    setImageResource(R.drawable.contacts_tw_ic_ab_back_mtrl_stroke)
-                    imageTintList=ColorStateList.valueOf(ink)
-                    background=ColorDrawable(Color.TRANSPARENT);contentDescription="Back to call logs"
-                    setPadding(dp(10),dp(10),dp(10),dp(10))
-                    setOnClickListener{stopRecordingPlayback();recentsPage="Call Logs";recentsBodyCache=null;renderedScreenKey="";showMain()}
-                },LinearLayout.LayoutParams(dp(48),dp(48)))
-                bar.addView(label("Call recordings",22f,ink,true).apply{typeface=brandTypeface;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(6),0,0,0)},LinearLayout.LayoutParams(0,dp(54),1f))
-                head.addView(bar,LinearLayout.LayoutParams(-1,dp(56)).apply{topMargin=if(compactHeight)dp(2) else dp(10)})
-            } else if(callLogSelectMode){
+            if(callLogSelectMode){
                 // Samsung's selection header swaps the big "ShTalk" title for a
                 // centred "<n> selected" (21sp bold). The action row keeps the
                 // search icon and adds the All checkbox on the left plus a plain
@@ -1443,7 +1093,6 @@ class MainActivity : Activity() {
         val cachedBody=when(tab){"Contacts"->contactsBodyCache;"Recents"->recentsBodyCache;else->null}
         val needsBodyRender=cachedBody==null
         body = cachedBody ?: LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0,dp(4),0,dp(12)) }
-        body.tag="screenBody"
         body.visibility=View.VISIBLE
         body.setBackgroundColor(page)
         (body.parent as? android.view.ViewGroup)?.removeView(body)
@@ -1534,7 +1183,6 @@ class MainActivity : Activity() {
         // Stealing focus here while the inline search field is open hid the
         // keyboard on every debounced rebuild.
         if(!searchOpen){ root.requestFocus(); searchBarView=null }
-        screenRootCache[screenKey]=root
         setContentView(root)
         // A rebuilt search header creates a new EditText. Restore focus/IME so
         // inline search stays editable after any refresh or Back navigation.
@@ -1572,8 +1220,7 @@ class MainActivity : Activity() {
         // number a movable caret, selection handles and long-press Paste.
         input = EditText(this).apply {
             setText(if(number.isEmpty()) "" else number)
-            // Samsung DialpadEditTextStyle: dialpad_digits_text_size = 43dp.
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 43f * screenScale)
+            textSize=sp(34f)
             setTextColor(ink)
             setTypeface(uiRegular)
             setSingleLine(true)
@@ -1597,7 +1244,7 @@ class MainActivity : Activity() {
                     val typed=s?.toString().orEmpty()
                     if(typed==number)return
                     number=typed
-                    input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, when(number.length){0->43f;in 1..12->43f;in 13..16->36f;else->30f} * screenScale)
+                    input.textSize=when(number.length){0->sp(34f);in 1..8->sp(34f);in 9..12->sp(28f);else->sp(24f)}
                     keypadDeleteView?.visibility=if(number.isBlank())View.INVISIBLE else View.VISIBLE
                     keypadT9View?.let{showT9Matches(it)}
                     refreshPasteSuggestion()
@@ -1665,29 +1312,22 @@ class MainActivity : Activity() {
         val keys = listOf(listOf("1","2","3"),listOf("4","5","6"),listOf("7","8","9"),listOf("*","0","#"))
         val letters=mapOf("0" to "+","2" to "ABC","3" to "DEF","4" to "GHI","5" to "JKL","6" to "MNO","7" to "PQRS","8" to "TUV","9" to "WXYZ")
         keys.forEach { line ->
-            val r=row().apply{setPadding(0,0,0,0)}; line.forEach { key ->
+            val r=row().apply{setPadding(dp(29),0,dp(29),0)}; line.forEach { key ->
                 val keyButton=LinearLayout(this).apply{
                     orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
-                    background=RippleDrawable(ColorStateList.valueOf(if(darkMode)0x29FFFFFF else 0x1A000000),rounded(Color.TRANSPARENT,40),rounded(Color.WHITE,40))
+                    background=RippleDrawable(ColorStateList.valueOf(if(darkMode)0x445ED998 else 0x2237A36B),rounded(Color.TRANSPARENT,40),rounded(Color.WHITE,40))
                     isClickable=true;isFocusable=true;contentDescription=if(key=="*")"Star" else if(key=="#")"Pound" else key
-                    
-                    val contentGroup = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                        isClickable=false; isFocusable=false
-                        addView(dpLabel(key,if(key=="*"||key=="#")35f else if(compactHeight)30f else 33f,ink,false),LinearLayout.LayoutParams(-1,dp(if(compactHeight)38 else 42)))
-                        // Samsung marks "1" with a voicemail glyph rather than letters.
-                        val sub:View=if(key=="1") FrameLayout(this@MainActivity).apply{
-                            addView(VoicemailGlyph(this@MainActivity, mutedInk),FrameLayout.LayoutParams(dp(18),dp(10),Gravity.CENTER))
-                        } else dpLabel(letters[key].orEmpty(),12f,mutedInk,false)
-                        // Samsung tucks the letters/voicemail glyph tightly under
-                        // the digit; translation keeps the digit itself anchored.
-                        sub.translationY=-dp(11).toFloat()
-                        addView(sub,LinearLayout.LayoutParams(-1,dp(18)))
-                    }
-                    addView(contentGroup, LinearLayout.LayoutParams(-1, -2))
-                    
-                    setOnClickListener { keypadFeedback(key);insertNumberAtCursor(key);deleteButton.visibility=View.VISIBLE }
-                    attachStillLongPress(this, contentGroup) {
+                    addView(label(key,if(compactHeight)32f else 36f,ink,false),LinearLayout.LayoutParams(-1,dp(if(compactHeight)40 else 44)))
+                    // Samsung marks "1" with a voicemail glyph rather than letters.
+                    val sub:View=if(key=="1") FrameLayout(this@MainActivity).apply{
+                        addView(VoicemailGlyph(this@MainActivity, mutedInk),FrameLayout.LayoutParams(dp(18),dp(10),Gravity.CENTER))
+                    } else label(letters[key].orEmpty(),11f,mutedInk,true)
+                    // Samsung tucks the letters/voicemail glyph tightly under
+                    // the digit; translation keeps the digit itself anchored.
+                    sub.translationY=-dp(10).toFloat()
+                    addView(sub,LinearLayout.LayoutParams(-1,dp(18)))
+                    setOnClickListener { press(this){keypadFeedback(key);insertNumberAtCursor(key);deleteButton.visibility=View.VISIBLE} }
+                    attachStillLongPress(this) {
                         if(key=="0"){
                             val balanceTarget=getSharedPreferences("dialer",MODE_PRIVATE).getString("long_press_zero","").orEmpty().trim()
                             if(balanceTarget.isBlank())toast("Set the long-press 0 number in Settings first")
@@ -1702,12 +1342,12 @@ class MainActivity : Activity() {
                     // Keep every keypad row at one fixed height.  Previously the
                     // typed/T9 state used a shorter row than the blank state,
                     // which made the entire keypad jump upward on the first tap.
-                    val lp=LinearLayout.LayoutParams(0,dp(if(compactHeight)62 else 72),1f);r.addView(keyButton,lp)
+                    val lp=LinearLayout.LayoutParams(0,dp(if(compactHeight)66 else 78),1f);lp.setMargins(0,dp(1),0,dp(1));r.addView(keyButton,lp)
             }; body.addView(r)
         }
         // Samsung shows only the green call button on an empty keypad; the
         // add-contact and delete controls appear once a number is entered.
-        val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER;setPadding(0,0,0,0)}
+        val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER;setPadding(dp(28),0,dp(28),0)}
         val addContact=button("＋",Color.TRANSPARENT,mutedInk){showAddContact()}.apply{textSize=sp(30f);setPadding(0,0,0,0);contentDescription="Add contact";visibility=if(number.isBlank())View.INVISIBLE else View.VISIBLE}
         addContactAction=addContact
         actions.addView(addContact,LinearLayout.LayoutParams(0,dp(if(compactHeight)64 else 72),1f))
@@ -1721,11 +1361,6 @@ class MainActivity : Activity() {
         }
         val callSize=if(compactHeight)56 else 64
         val callWrap=LinearLayout(this).apply{gravity=Gravity.CENTER;addView(callButton,LinearLayout.LayoutParams(dp(callSize),dp(callSize)))}
-        
-        applySamsungTap(addContact)
-        applySamsungTap(callWrap, callButton)
-        applySamsungTap(deleteButton)
-        
         actions.addView(callWrap,LinearLayout.LayoutParams(0,dp(callSize),1f))
         deleteActionView=deleteButton
         actions.addView(deleteButton,LinearLayout.LayoutParams(0,dp(if(compactHeight)64 else 72),1f))
@@ -1736,14 +1371,6 @@ class MainActivity : Activity() {
     }
     private fun showCallChooser(){
         if(number.isBlank()){toast("Enter a number first");return}
-        // Settings → SIM calls. When the SIM/SIP prompt is disabled every
-        // generic Call button dials straight over SIP (no extra dialog).
-        // Explicit SIM surfaces (swipe action, Contacts SIM chip, history
-        // detail "Call via SIM") still call callSim() directly.
-        if(!getSharedPreferences("sim_calls",MODE_PRIVATE).getBoolean("ask_before_call",true)){
-            startSipCall(number)
-            return
-        }
         // The green dial button and the row's Call action must place a call
         // directly. Opening a history dialog here forced a second tap and made
         // one-tap calling from Recents effectively broken.
@@ -1765,9 +1392,7 @@ class MainActivity : Activity() {
         if(number.isBlank()){
             val last=getSharedPreferences("dialer",MODE_PRIVATE).getString("last_dialed","").orEmpty()
             if(last.isBlank()){toast("Enter a number first");return}
-            number=last
-            showCallChooser()
-            return
+            number=last;renderedScreenKey="";showMain();return
         }
         showCallChooser()
     }
@@ -1898,7 +1523,6 @@ class MainActivity : Activity() {
         val data=intent.data?:return false
         val target=parseCallLink(data.toString())?:return false
         hideDialKeyboard()
-        welcomeOpen=false
         number=target
         getSharedPreferences("dialer",MODE_PRIVATE).edit().putString("last_dialed",target).apply()
         // No keypad step and no forced route: the user picks SIM or SIP once.
@@ -1916,7 +1540,6 @@ class MainActivity : Activity() {
                 val target=parseCallLink(input.text?.toString().orEmpty())
                 if(target==null){toast("Enter a valid tel: or sip: link");return@setPositiveButton}
                 hideDialKeyboard()
-                welcomeOpen=false
                 number=target
                 getSharedPreferences("dialer",MODE_PRIVATE).edit().putString("last_dialed",target).apply()
                 showCallChooser()
@@ -1925,7 +1548,7 @@ class MainActivity : Activity() {
     }
     /** Samsung-style anchored popup menu instead of a full-width dialog. */
     private fun showAppMenuFull(anchorView: View? = null){
-        val entries=arrayOf("Keypad","Call logs","Contacts","Recordings","SIP account","Settings","Favourites & speed dial","Appearance","Open call link","Check for updates","Welcome screen")
+        val entries=arrayOf("Keypad","Call logs","Contacts","Recordings","SIP account","Settings","Favourites & speed dial","Appearance","Open call link")
         val menu=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             background=rounded(surface,18)
@@ -1945,13 +1568,10 @@ class MainActivity : Activity() {
                     1->{stopRecordingPlayback();tab="Recents";recentsPage="Call Logs";recentsBodyCache=null;renderedScreenKey="";showMain()}
                     2->{tab="Contacts";showMain()}
                     3->{stopRecordingPlayback();tab="Recents";recentsPage="Call Recordings";recentsBodyCache=null;renderedScreenKey="";showMain()}
-                    4->showSipSetup()
-                    5->openAppSettings()
+                    4,5->showSipSetup()
                     6->{tab="Favourites";showMain()}
                     7->showThemeChooser()
                     8->showOpenCallLinkDialog()
-                    9->checkForUpdates()
-                    10->showWelcome()
                 }}
             },LinearLayout.LayoutParams(dp(226),dp(49)))
         }
@@ -1969,7 +1589,7 @@ class MainActivity : Activity() {
         val entries=if(tab=="Recents")
             arrayOf("Keypad","Call logs","Contacts","Filter call log","Call recordings","SIP account","Favourites & speed dial","Check for updates","Theme","Open call link")
         else
-            arrayOf("Keypad","Call logs","Contacts","SIP account","Settings","Favourites & speed dial","Check for updates","Theme","Open call link")
+            arrayOf("Keypad","Call logs","Contacts","SIP account","Favourites & speed dial","Check for updates","Theme","Open call link")
         android.app.AlertDialog.Builder(this).setTitle("ShTalk").setItems(entries){_,i->
             searchOpen=false;queryText=""
             if(tab=="Recents")when(i){
@@ -1988,11 +1608,10 @@ class MainActivity : Activity() {
                 1->{tab="Recents";recentsPage="Call Logs";showMain()}
                 2->{tab="Contacts";showMain()}
                 3->showSipSetup()
-                4->openAppSettings()
-                5->{tab="Favourites";showMain()}
-                6->checkForUpdates()
-                7->showThemeChooser()
-                8->showOpenCallLinkDialog()
+                4->{tab="Favourites";showMain()}
+                5->checkForUpdates()
+                6->showThemeChooser()
+                7->showOpenCallLinkDialog()
             }
         }.show().also{styleHistoryDialog(it)}
     }
@@ -2129,8 +1748,6 @@ class MainActivity : Activity() {
             entries.add("${matching.substringBeforeLast('|')}|${durationSeconds.coerceAtLeast(0)}")
             prefs.edit().putStringSet("calls",entries).apply()
         }
-        indexSipCall(target,durationSeconds)
-        indexLatestSipRecording(target,durationSeconds)
         activeSipRecentTimestamp=0L
     }
     private fun styleHistoryDialog(dialog:android.app.AlertDialog){
@@ -2175,7 +1792,7 @@ class MainActivity : Activity() {
         header.addView(if(avatar.drawable!=null)avatar else label(contactNameFor(normalized)?.firstOrNull()?.uppercase()?:"?",22f,Color.WHITE,true).apply{gravity=Gravity.CENTER;background=rounded(accent,90)},LinearLayout.LayoutParams(dp(74),dp(74)))
         val who=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(14),0,0,0)};who.addView(label(contactNameFor(normalized)?:normalized,24f,ink,true).apply{gravity=Gravity.START});who.addView(label(normalized,16f,mutedInk,false).apply{gravity=Gravity.START});header.addView(who,LinearLayout.LayoutParams(0,dp(80),1f));header.addView(vectorButton(R.drawable.phone_logs_detail_action_bar_info_detail,"Contact details",{openContactInfo(normalized)}),LinearLayout.LayoutParams(dp(48),dp(64)));root.addView(header)
         root.addView(Space(this),LinearLayout.LayoutParams(1,0,1f))
-        fun actionButton(icon:Int,title:String,bg:Int,action:()->Unit)=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER;setPadding(dp(8),0,dp(8),0);background=rounded(bg,28);isClickable=true;setOnClickListener{action()};addView(ImageView(this@MainActivity).apply{setImageResource(icon);imageTintList=ColorStateList.valueOf(if(bg==accent)Color.WHITE else ink);setPadding(dp(6),dp(6),dp(6),dp(6))},LinearLayout.LayoutParams(dp(44),dp(52)));addView(label(title,15f,if(bg==accent)Color.WHITE else ink,true).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;gravity=Gravity.CENTER})}
+        fun actionButton(icon:Int,title:String,bg:Int,action:()->Unit)=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER;setPadding(dp(18),0,dp(18),0);background=rounded(bg,28);isClickable=true;setOnClickListener{action()};addView(ImageView(this@MainActivity).apply{setImageResource(icon);imageTintList=ColorStateList.valueOf(if(bg==accent)Color.WHITE else ink);setPadding(dp(8),dp(8),dp(8),dp(8))},LinearLayout.LayoutParams(dp(52),dp(52)));addView(label(title,20f,if(bg==accent)Color.WHITE else ink,true))}
         root.addView(actionButton(R.drawable.phone_keypad_ic_call,"Call",accent){number=normalized;showCallChooser()},LinearLayout.LayoutParams(-1,dp(58)).apply{setMargins(0,0,0,dp(10))})
         root.addView(actionButton(R.drawable.call_history_add_tag,"Call history",if(darkMode)0xff242426.toInt() else Color.WHITE){showSamsungCallHistoryDetail(normalized)},LinearLayout.LayoutParams(-1,dp(58)))
         val quick=samsungQuickActions(listOf(
@@ -2255,68 +1872,12 @@ class MainActivity : Activity() {
     private fun showSipCallControls(target:String){
         mainVisible=false;callTarget=target;inSipCallScreen=true
         addContactReturnTab=null;contactDetailOpen=false
-        // Full-bleed contact-card photo exactly like the Samsung InCallUI: the
-        // photo fills the whole screen under a soft top/bottom scrim, while the
-        // name and controls float above it. Without a photo the solid page and
-        // the large circular avatar are used instead.
-        val callerPhoto=contactPhotoFor(target)
-        val hasPhoto=callerPhoto!=null
-        callScreenPhotoBackdrop=hasPhoto
-        val fg=if(hasPhoto)Color.WHITE else ink
-        val fgMuted=if(hasPhoto)0xFFD3D3D8.toInt() else mutedInk
-        // Over a photo the system bars must use light icons; the normal theme
-        // colours are restored by showMain() when the call screen closes.
-        window.statusBarColor=if(hasPhoto)Color.BLACK else page
-        window.navigationBarColor=if(hasPhoto)Color.BLACK else page
-        window.decorView.systemUiVisibility=if(hasPhoto||darkMode)0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        val root=FrameLayout(this).apply{setBackgroundColor(if(hasPhoto)Color.BLACK else page)}
-        if(hasPhoto){
-            // Decode once and share the bitmap between the two layers. The
-            // rear layer may crop because it is only a fill, but the caller
-            // photo itself is FIT_CENTER so no part of the contact card is
-            // ever zoomed or cut off.
-            val callerBitmap=decodeContactPhotoScaled(callerPhoto,resources.displayMetrics.widthPixels)
-            if(callerBitmap!=null){
-                val backdrop=ImageView(this).apply{
-                    scaleType=ImageView.ScaleType.CENTER_CROP
-                    alpha=.72f
-                    setImageBitmap(callerBitmap)
-                    if(Build.VERSION.SDK_INT>=31){
-                        setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
-                            dp(30).toFloat(),dp(30).toFloat(),
-                            android.graphics.Shader.TileMode.CLAMP
-                        ))
-                    }
-                    contentDescription="Caller photo background"
-                }
-                root.addView(backdrop,FrameLayout.LayoutParams(-1,-1))
-                root.addView(View(this).apply{
-                    setBackgroundColor(0x99000000.toInt())
-                },FrameLayout.LayoutParams(-1,-1))
-                val foreground=ImageView(this).apply{
-                    scaleType=ImageView.ScaleType.FIT_CENTER
-                    adjustViewBounds=true
-                    setImageBitmap(callerBitmap)
-                    contentDescription="Caller photo"
-                }
-                root.addView(foreground,FrameLayout.LayoutParams(-1,-1))
-            }
-            // Darken the status-bar area and the bottom control shelf so white
-            // text and discs stay legible over any photo.
-            root.addView(View(this).apply{
-                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(0xB3000000.toInt(),0x00000000))
-            },FrameLayout.LayoutParams(-1,dp(280),Gravity.TOP))
-            root.addView(View(this).apply{
-                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(0x00000000,0xF0000000.toInt()))
-            },FrameLayout.LayoutParams(-1,dp(660),Gravity.BOTTOM))
-        }
-        val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_HORIZONTAL}
-        root.addView(content,FrameLayout.LayoutParams(-1,-1))
+        val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_HORIZONTAL;setBackgroundColor(page)}
         // Compact top bar (matches the app's Samsung header).
         val top=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(8),statusInsetPx()+dp(4),dp(10),dp(2))}
         top.addView(ImageButton(this).apply{
             setImageResource(R.drawable.contacts_tw_ic_ab_back_mtrl_stroke)
-            imageTintList=ColorStateList.valueOf(fg)
+            imageTintList=ColorStateList.valueOf(ink)
             background=ColorDrawable(Color.TRANSPARENT)
             contentDescription="Minimize call"
             setPadding(dp(12),dp(12),dp(12),dp(12))
@@ -2324,64 +1885,57 @@ class MainActivity : Activity() {
         },LinearLayout.LayoutParams(dp(52),dp(52)))
         top.addView(Space(this),LinearLayout.LayoutParams(0,dp(52),1f))
         var callMore: TextView? = null
-        callMore=button("⋮",Color.TRANSPARENT,fg){showAppMenuFull(callMore)}.apply{contentDescription="More options";textSize=sp(26f);setPadding(0,0,0,0)}
+        callMore=button("⋮",Color.TRANSPARENT,ink){showAppMenuFull(callMore)}.apply{contentDescription="More options";textSize=sp(26f);setPadding(0,0,0,0)}
         top.addView(callMore,LinearLayout.LayoutParams(dp(44),dp(52)))
-        content.addView(top,LinearLayout.LayoutParams(-1,-2))
+        root.addView(top,LinearLayout.LayoutParams(-1,-2))
         // Samsung InCallUI places the call state in a soft pill, the running
         // timer above the caller name, and the large circular photo below it.
         val statusPill=LinearLayout(this).apply{
             gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),dp(5),dp(12),dp(5))
-            background=rounded(if(hasPhoto)0x33FFFFFF else if(darkMode)0xff1c1c1f.toInt() else 0xffe8e8ec.toInt(),20)
+            background=rounded(if(darkMode)0xff1c1c1f.toInt() else 0xffe8e8ec.toInt(),20)
         }
         statusPill.addView(View(this).apply{background=rounded(accent,4)},LinearLayout.LayoutParams(dp(7),dp(7)).apply{rightMargin=dp(8)})
-        callStatusView=label("Calling…",13f,fgMuted,true).apply{gravity=Gravity.START}
+        callStatusView=label("Calling…",13f,mutedInk,true).apply{gravity=Gravity.START}
         statusPill.addView(callStatusView,LinearLayout.LayoutParams(-2,dp(20)))
-        content.addView(statusPill,LinearLayout.LayoutParams(-2,dp(32)).apply{topMargin=dp(4)})
-        callTimerView=label("",17f,fg,true).apply{gravity=Gravity.CENTER;typeface=brandTypeface}
-        content.addView(callTimerView,LinearLayout.LayoutParams(-1,dp(26)).apply{topMargin=dp(6)})
+        root.addView(statusPill,LinearLayout.LayoutParams(-2,dp(32)).apply{topMargin=dp(4)})
+        callTimerView=label("",17f,ink,true).apply{gravity=Gravity.CENTER;typeface=brandTypeface}
+        root.addView(callTimerView,LinearLayout.LayoutParams(-1,dp(26)).apply{topMargin=dp(6)})
         val caller=contactNameFor(target)
-        content.addView(label(caller?:target,34f,fg,true).apply{
+        root.addView(label(caller?:target,34f,ink,true).apply{
             typeface=brandTypeface;gravity=Gravity.CENTER;includeFontPadding=false
             setPadding(dp(20),dp(2),dp(20),0);maxLines=1
             ellipsize=android.text.TextUtils.TruncateAt.END
         },LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(2)})
         val identity=LinearLayout(this).apply{gravity=Gravity.CENTER}
         identity.addView(label("SIP",10f,accent,true).apply{
-            background=rounded(if(hasPhoto)0x4011A85F else if(darkMode)0xff143324.toInt() else 0xffdff3e6.toInt(),10)
+            background=rounded(if(darkMode)0xff143324.toInt() else 0xffdff3e6.toInt(),10)
             setPadding(dp(8),dp(3),dp(8),dp(3))
         },LinearLayout.LayoutParams(-2,dp(20)).apply{rightMargin=dp(8)})
-        if(caller!=null)identity.addView(label(target,14f,fgMuted).apply{
+        if(caller!=null)identity.addView(label(target,14f,mutedInk).apply{
             gravity=Gravity.CENTER;includeFontPadding=false;maxLines=1;maxWidth=dp(280)
             ellipsize=android.text.TextUtils.TruncateAt.END
         },LinearLayout.LayoutParams(-2,dp(20)))
-        content.addView(identity,LinearLayout.LayoutParams(-1,dp(26)))
-        val callQualityView=label("Network: waiting",11f,fgMuted,true).apply{
-            gravity=Gravity.CENTER
-            contentDescription="SIP call quality"
-        }
-        content.addView(callQualityView,LinearLayout.LayoutParams(-1,dp(24)).apply{topMargin=dp(2)})
-        inCallBalanceView=label(formatCallBalance(cachedSipBalanceAmount),11f,if(cachedSipBalanceAmount!=null)accent else fgMuted,true).apply{
+        root.addView(identity,LinearLayout.LayoutParams(-1,dp(26)))
+        inCallBalanceView=label(formatCallBalance(cachedSipBalanceAmount),11f,if(cachedSipBalanceAmount!=null)accent else mutedInk,true).apply{
             gravity=Gravity.CENTER;maxLines=2
             contentDescription="SIP balance and estimated remaining minutes"
-            background=rounded(if(hasPhoto)0x33FFFFFF else softSurface,10);setPadding(dp(10),dp(3),dp(10),dp(3))
+            background=rounded(softSurface,10);setPadding(dp(10),dp(3),dp(10),dp(3))
         }
-        content.addView(inCallBalanceView,LinearLayout.LayoutParams(-2,dp(36)).apply{topMargin=dp(2)})
+        root.addView(inCallBalanceView,LinearLayout.LayoutParams(-2,dp(36)).apply{topMargin=dp(2)})
         val callAccount=getSharedPreferences("sip",MODE_PRIVATE).getString("user","").orEmpty().trim()
         if(callAccount.isNotBlank())refreshInCallBalance(callAccount)
-        if(!hasPhoto){
-            val photoFrame=FrameLayout(this).apply{
-                background=rounded(if(darkMode)0xff242428.toInt() else 0xffe3e3e7.toInt(),60)
-                elevation=dp(3).toFloat()
-            }
-            val callerImage=ImageView(this).apply{
-                scaleType=ImageView.ScaleType.CENTER_CROP;setBackground(rounded(accent,56))
-                clipToOutline=true;outlineProvider=ViewOutlineProvider.BACKGROUND
-                loadContactPhoto(this,contactPhotoFor(target))
-            }
-            photoFrame.addView(callerImage,FrameLayout.LayoutParams(dp(104),dp(104),Gravity.CENTER).apply{setMargins(dp(4),dp(4),dp(4),dp(4))})
-            content.addView(photoFrame,LinearLayout.LayoutParams(dp(112),dp(112)).apply{topMargin=dp(10)})
+        val photoFrame=FrameLayout(this).apply{
+            background=rounded(if(darkMode)0xff242428.toInt() else 0xffe3e3e7.toInt(),60)
+            elevation=dp(3).toFloat()
         }
-        content.addView(Space(this),LinearLayout.LayoutParams(1,0,1f))
+        val callerImage=ImageView(this).apply{
+            scaleType=ImageView.ScaleType.CENTER_CROP;setBackground(rounded(accent,56))
+            clipToOutline=true;outlineProvider=ViewOutlineProvider.BACKGROUND
+            loadContactPhoto(this,contactPhotoFor(target))
+        }
+        photoFrame.addView(callerImage,FrameLayout.LayoutParams(dp(104),dp(104),Gravity.CENTER).apply{setMargins(dp(4),dp(4),dp(4),dp(4))})
+        root.addView(photoFrame,LinearLayout.LayoutParams(dp(112),dp(112)).apply{topMargin=dp(10)})
+        root.addView(Space(this),LinearLayout.LayoutParams(1,0,1f))
         // Samsung in_call_button: 65dp circular icon + 12sp label, 3 per row.
         val controlRefreshes=mutableListOf<()->Unit>()
         lateinit var refresh:()->Unit
@@ -2389,39 +1943,33 @@ class MainActivity : Activity() {
             val group=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER}
             val iv=ImageView(this).apply{
                 scaleType=ImageView.ScaleType.CENTER_INSIDE
-                val idleDisc=if(hasPhoto)0x33FFFFFF else callDisc
-                setImageResource(icon);imageTintList=ColorStateList.valueOf(fg)
-                setPadding(dp(3),dp(3),dp(3),dp(3));background=rounded(idleDisc,40)
+                setImageResource(icon);imageTintList=ColorStateList.valueOf(ink)
+                setPadding(dp(3),dp(3),dp(3),dp(3));background=rounded(callDisc,40)
                 contentDescription=title;isClickable=true;isFocusable=true
-                setOnClickListener{performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);press(this){action();refresh()}}
+                setOnClickListener{press(this){action();refresh()}}
             }
-            val lab=label(title,12f,fgMuted).apply{
+            val lab=label(title,12f,mutedInk).apply{
                 gravity=Gravity.CENTER;includeFontPadding=false;maxLines=1
             }
             group.addView(iv,LinearLayout.LayoutParams(dp(65),dp(65)))
             group.addView(lab,LinearLayout.LayoutParams(-1,dp(18)).apply{topMargin=dp(3)})
             controlRefreshes+={
                 val on=active()
-                val idleDisc=if(hasPhoto)0x33FFFFFF else callDisc
                 iv.setImageResource(if(on)activeIcon else icon)
-                iv.imageTintList=ColorStateList.valueOf(if(on)activeTint else fg)
-                iv.background=rounded(if(on)callActiveBg else idleDisc,40)
-                lab.setTextColor(if(on)activeTint else fgMuted)
+                iv.imageTintList=ColorStateList.valueOf(if(on)activeTint else ink)
+                iv.background=rounded(if(on)callActiveBg else callDisc,40)
+                lab.setTextColor(if(on)activeTint else mutedInk)
             }
             return group
         }
         refresh={controlRefreshes.forEach{it()}}
-        val qualityRefresh={callQualityView.text=LinphoneSipEngine.callQualitySummary()}
-        controlRefreshes+=qualityRefresh
         sipControlRefresh=refresh
         LinphoneSipEngine.controlRefreshListener=refresh
         // Samsung groups the in-call controls on a lifted rounded card.
         val card=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_HORIZONTAL
             setPadding(dp(6),dp(10),dp(6),dp(10))
-            // Over a photo the shelf is a translucent dark card; otherwise the
-            // normal lifted surface colour is kept.
-            background=rounded(if(hasPhoto)0x73000000 else if(darkMode)0xff141416.toInt() else Color.WHITE,28)
+            background=rounded(if(darkMode)0xff141416.toInt() else Color.WHITE,28)
             elevation=dp(2).toFloat()
         }
         // Source layout uses two rows of three (during_call_six_button...).
@@ -2452,10 +2000,10 @@ class MainActivity : Activity() {
             },missedInk)
         ),LinearLayout.LayoutParams(-1,dp(88)))
         // 88 + 9 + 88 rows + 10dp top/bottom padding = 205dp of content.
-        content.addView(card,LinearLayout.LayoutParams(-1,dp(206)).apply{leftMargin=dp(12);rightMargin=dp(12)})
-        content.addView(Space(this),LinearLayout.LayoutParams(1,dp(14)))
+        root.addView(card,LinearLayout.LayoutParams(-1,dp(206)).apply{leftMargin=dp(12);rightMargin=dp(12)})
+        root.addView(Space(this),LinearLayout.LayoutParams(1,dp(14)))
         // A single prominent red hangup circle, as in Samsung's InCallUI.
-        content.addView(ImageButton(this).apply{
+        root.addView(ImageButton(this).apply{
             setImageResource(R.drawable.ic_call_end)
             imageTintList=ColorStateList.valueOf(Color.WHITE)
             setPadding(dp(6),dp(6),dp(6),dp(6))
@@ -2464,19 +2012,13 @@ class MainActivity : Activity() {
             elevation=dp(3).toFloat()
             setOnClickListener{callHaptic(it,false);navigationToken++;LinphoneSipEngine.hangup();renderedScreenKey="";leaveSipCallScreen();showMain()}
         },LinearLayout.LayoutParams(dp(64),dp(64)))
-        content.addView(label("End call",11f,fgMuted).apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(-1,dp(20)).apply{topMargin=dp(2)})
-        content.addView(Space(this),LinearLayout.LayoutParams(1,dp(navigationInsetPx()+dp(8))))
+        root.addView(label("End call",11f,mutedInk).apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(-1,dp(20)).apply{topMargin=dp(2)})
+        root.addView(Space(this),LinearLayout.LayoutParams(1,dp(navigationInsetPx()+dp(8))))
         setContentView(root);enter(root);refresh()
         proximityManager=getSystemService(SENSOR_SERVICE) as? SensorManager
-        // The wake-up variant keeps delivering near/far transitions after the
-        // screen turns off from the proximity wake lock.
-        proximitySensor=proximityManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY,true)
-            ?: proximityManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
+        proximitySensor=proximityManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
         proximityWakeLock=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,"Shtalk:Proximity")
         proximitySensor?.let{proximityManager?.registerListener(proximityListener,it,SensorManager.SENSOR_DELAY_NORMAL)}
-        // A rotation / minimized-call return may arrive with the hand already
-        // near the ear; apply the engine's last reading immediately.
-        LinphoneSipEngine.reapplyProximityIfNeeded()
         bindCallStateListener()
         updateSipCallState(LinphoneSipEngine.callState,"Calling…")
         refreshBalanceForCall()
@@ -2492,16 +2034,6 @@ class MainActivity : Activity() {
         LinphoneSipEngine.callStateListener={state,message->runOnUiThread{updateSipCallState(state,message)}}
     }
     private fun updateSipCallState(state:Call.State,message:String){
-        if(state!=lastHapticCallState){
-            when(state){
-                Call.State.OutgoingRinging,Call.State.OutgoingProgress ->
-                    window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                Call.State.Connected,Call.State.StreamsRunning ->
-                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                else -> Unit
-            }
-            lastHapticCallState=state
-        }
         if(state==Call.State.End||state==Call.State.Error||state==Call.State.Released){
             callUiHandler.removeCallbacksAndMessages(null)
             SipCallNotificationService.stop(this)
@@ -2509,7 +2041,6 @@ class MainActivity : Activity() {
             callStatusView?.text=if(state==Call.State.Error)"Call failed" else "Call ended"
             sipControlRefresh?.invoke()
             LinphoneSipEngine.callStateListener=null
-            lastHapticCallState=null
             leaveSipCallScreen()
             // A finished call must not repopulate the dialpad on the next open.
             number=""
@@ -2539,7 +2070,7 @@ class MainActivity : Activity() {
             else->message.replace("Early Media","Ringing…",ignoreCase=true).ifBlank{"Connecting…"}
         }
         callStatusView?.text=text
-        callStatusView?.setTextColor(if(state==Call.State.Connected||state==Call.State.StreamsRunning)accent else if(callScreenPhotoBackdrop)0xFFD3D3D8.toInt() else mutedInk)
+        callStatusView?.setTextColor(if(state==Call.State.Connected||state==Call.State.StreamsRunning)accent else mutedInk)
         val startedAt=LinphoneSipEngine.callStartedAt
         sipControlRefresh?.invoke()
         if(startedAt>0){val seconds=(System.currentTimeMillis()-startedAt)/1000;callTimerView?.text=String.format(java.util.Locale.getDefault(),"%02d:%02d",seconds/60,seconds%60);callUiHandler.removeCallbacksAndMessages(null);callUiHandler.postDelayed({updateSipCallState(state,message)},1000)}
@@ -2583,243 +2114,11 @@ class MainActivity : Activity() {
         if(LinphoneSipEngine.controlRefreshListener===sipControlRefresh)
             LinphoneSipEngine.controlRefreshListener=null
         sipControlRefresh=null
-        updateHandler.removeCallbacksAndMessages(null)
-        dismissUpdateProgress()
         super.onDestroy()
     }
-    // GitHub Releases is the primary update source. The published website
-    // manifest stays as a fallback only when GitHub cannot be reached.
-    private fun scheduleAutomaticUpdateCheck(delayMs:Long=2500L){
-        updateHandler.postDelayed({
-            if(isFinishing||isDestroyed)return@postDelayed
-            if(welcomeOpen||inSipCallScreen||smsComposerOpen||balancePortalWebView!=null)return@postDelayed
-            val prefs=getSharedPreferences("updates",MODE_PRIVATE)
-            val now=System.currentTimeMillis()
-            if(now-prefs.getLong("last_auto_check",0L)<6*60*60*1000L)return@postDelayed
-            prefs.edit().putLong("last_auto_check",now).apply()
-            checkForUpdates(true)
-        },delayMs)
-    }
-    private fun checkForUpdates(automatic:Boolean=false){
-        if(updateCheckInProgress)return
-        updateCheckInProgress=true
-        if(!automatic)toast("Checking GitHub for updates…")
-        Thread{
-            var found:ReleaseUpdate?=null
-            var error:String?=null
-            try{
-                found=fetchLatestGitHubRelease()
-            }catch(e:Exception){
-                error=e.message?:"GitHub unreachable"
-                try{found=fetchWebsiteRelease()}catch(e2:Exception){error="$error · fallback: ${e2.message?:"unavailable"}"}
-            }
-            val update=found
-            runOnUiThread{
-                updateCheckInProgress=false
-                if(update==null){
-                    if(!automatic)toast("Update check failed: $error")
-                    return@runOnUiThread
-                }
-                if(isNewerThanInstalled(update))showUpdateDialog(update)
-                else if(!automatic)toast("Up to date · v${update.versionName}")
-            }
-        }.start()
-    }
-    private fun fetchLatestGitHubRelease():ReleaseUpdate{
-        val conn=URL(githubReleaseApi).openConnection() as HttpURLConnection
-        conn.requestMethod="GET";conn.connectTimeout=15000;conn.readTimeout=20000
-        conn.setRequestProperty("Accept","application/vnd.github+json")
-        conn.setRequestProperty("User-Agent","ShTalk/${installedVersionName()}")
-        val code=conn.responseCode
-        val stream=if(code in 200..299)conn.inputStream else conn.errorStream
-        val text=stream?.bufferedReader()?.use{it.readText()}.orEmpty()
-        if(code !in 200..299)throw Exception("GitHub HTTP $code")
-        val json=JSONObject(text)
-        val tag=json.optString("tag_name").ifBlank{json.optString("name")}
-        val body=json.optString("body")
-        var apkUrl=""
-        var sha256:String?=null
-        val assets=json.optJSONArray("assets")
-        if(assets!=null){
-            var i=0
-            while(i<assets.length()&&apkUrl.isBlank()){
-                val asset=assets.optJSONObject(i)
-                if(asset!=null){
-                    val name=asset.optString("name")
-                    if(name.startsWith("ShTalk",true)&&name.endsWith(".apk",true)){
-                        apkUrl=trustedApkUrl(asset.optString("browser_download_url"),true)
-                        sha256=asset.optString("digest").removePrefix("sha256:").takeIf{it.length==64}
-                    }
-                }
-                i++
-            }
-        }
-        if(apkUrl.isBlank())throw Exception("No signed APK on GitHub release")
-        val fromAsset=apkUrl.substringAfterLast('/').removePrefix("ShTalk-v").removeSuffix(".apk")
-        val versionName=tag.removePrefix("v").ifBlank{fromAsset}
-        val codeLine=body.lineSequence().firstOrNull{it.contains("Version code:",true)}
-        val versionCode=codeLine?.substringAfter(":")?.filter(Char::isDigit)?.toIntOrNull()
-        return ReleaseUpdate(versionName,versionCode,apkUrl,sha256,body,"GitHub")
-    }
-    private fun fetchWebsiteRelease():ReleaseUpdate{
-        val conn=URL(defaultUpdateManifest).openConnection() as HttpURLConnection
-        conn.requestMethod="GET";conn.connectTimeout=15000;conn.readTimeout=20000
-        val code=conn.responseCode
-        val stream=if(code in 200..299)conn.inputStream else conn.errorStream
-        val text=stream?.bufferedReader()?.use{it.readText()}.orEmpty()
-        if(code !in 200..299)throw Exception("Manifest HTTP $code")
-        val json=JSONObject(text)
-        val versionCode=json.optInt("versionCode",0).takeIf{it>0}
-        return ReleaseUpdate(
-            json.optString("versionName"),
-            versionCode,
-            trustedApkUrl(json.optString("apkUrl"),false),
-            json.optString("sha256").takeIf{it.length==64},
-            json.optString("releaseNotes"),
-            "website"
-        )
-    }
-    private fun trustedApkUrl(raw:String,github:Boolean):String{
-        val uri=Uri.parse(raw)
-        require(uri.scheme=="https"){"APK URL must be HTTPS"}
-        val host=uri.host.orEmpty()
-        val path=uri.path.orEmpty()
-        val allowed=if(github)
-            (host=="github.com"&&path.startsWith("/Sh-Abir/shtalk/releases/download/"))||
-                host=="objects.githubusercontent.com"||host=="githubusercontent.com"
-        else host=="amader-net.com"&&path.startsWith("/static/downloads/shtalk/")
-        require(allowed){"APK host is not allowed"}
-        return raw
-    }
-    private fun installedVersionCode():Int=try{
-        val info=packageManager.getPackageInfo(packageName,0)
-        if(Build.VERSION.SDK_INT>=28)info.longVersionCode.toInt() else info.versionCode
-    }catch(_:Exception){57}
-    private fun installedVersionName():String=try{
-        packageManager.getPackageInfo(packageName,0).versionName?:"1.6.2"
-    }catch(_:Exception){"1.6.2"}
-    private fun versionTriplet(value:String):IntArray?{
-        val parts=value.trim().removePrefix("v").split(".").mapNotNull{it.filter(Char::isDigit).toIntOrNull()}
-        return if(parts.size>=3)intArrayOf(parts[0],parts[1],parts[2]) else null
-    }
-    private fun isNewerThanInstalled(update:ReleaseUpdate):Boolean{
-        update.versionCode?.let{if(it>installedVersionCode())return true}
-        val remote=versionTriplet(update.versionName)?:return false
-        val local=versionTriplet(installedVersionName())?:return false
-        return remote[0]>local[0]||
-            (remote[0]==local[0]&&(remote[1]>local[1]||
-                (remote[1]==local[1]&&remote[2]>local[2])))
-    }
-    private fun showUpdateDialog(update:ReleaseUpdate){
-        val codeLine=update.versionCode?.let{" (code $it)"}.orEmpty()
-        val notes=update.notes.lineSequence()
-            .filter{it.isNotBlank()&&!it.startsWith("Upload ")}
-            .take(7).joinToString("\n").take(420)
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Update available · v${update.versionName}")
-            .setMessage("ShTalk ${update.versionName}$codeLine is ready on ${update.source}.\n\n${
-                notes.ifBlank{"New improvements are available."}
-            }")
-            .setPositiveButton("Download & install"){_,_->downloadAndInstallUpdate(update)}
-            .setNeutralButton("Release page"){_,_->openReleasePage()}
-            .setNegativeButton("Later",null)
-            .show().also{styleHistoryDialog(it)}
-    }
-    private fun openReleasePage(){
-        val intent=Intent(Intent.ACTION_VIEW,Uri.parse(githubReleasePage))
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try{startActivity(intent)}catch(_:Exception){toast("Could not open browser")}
-    }
-    private fun dismissUpdateProgress(){
-        try{updateProgressDialog?.dismiss()}catch(_:Exception){}
-        updateProgressDialog=null
-    }
-    private fun downloadAndInstallUpdate(update:ReleaseUpdate){
-        if(updateDownloadInProgress)return
-        updateDownloadInProgress=true
-        runOnUiThread{
-            dismissUpdateProgress()
-            updateProgressDialog=android.app.ProgressDialog(this).apply{
-                setTitle("Updating ShTalk")
-                setMessage("Downloading v${update.versionName}…")
-                setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
-                max=100;setCancelable(false);show()
-            }
-        }
-        Thread{
-            var installed=false
-            try{
-                val apk=File(cacheDir,"ShTalk-update-${update.versionName}.apk")
-                if(apk.exists())apk.delete()
-                val conn=URL(update.apkUrl).openConnection() as HttpURLConnection
-                conn.connectTimeout=15000;conn.readTimeout=30000;conn.instanceFollowRedirects=true
-                val code=conn.responseCode
-                if(code !in 200..299)throw Exception("Download HTTP $code")
-                val total=conn.contentLengthLong
-                runOnUiThread{updateProgressDialog?.isIndeterminate=total<=0}
-                val digest=MessageDigest.getInstance("SHA-256")
-                var downloaded=0L
-                var lastPercent=-5
-                conn.inputStream.use{input->
-                    FileOutputStream(apk).use{out->
-                        val buffer=ByteArray(64*1024)
-                        while(true){
-                            val read=input.read(buffer)
-                            if(read<0)break
-                            out.write(buffer,0,read)
-                            digest.update(buffer,0,read)
-                            downloaded+=read
-                            if(total>0){
-                                val percent=(downloaded*100/total).toInt()
-                                if(percent>=lastPercent+5){
-                                    lastPercent=percent
-                                    val safe=percent.coerceAtMost(100)
-                                    runOnUiThread{updateProgressDialog?.progress=safe}
-                                }
-                            }
-                        }
-                    }
-                }
-                val actual=digest.digest().joinToString(""){b->"%02x".format(b)}
-                if(update.sha256!=null&&!actual.equals(update.sha256,true)){
-                    apk.delete()
-                    throw Exception("APK checksum mismatch")
-                }
-                installed=true
-                runOnUiThread{
-                    dismissUpdateProgress()
-                    updateDownloadInProgress=false
-                    installApk(apk)
-                }
-            }catch(e:Exception){
-                runOnUiThread{
-                    dismissUpdateProgress()
-                    updateDownloadInProgress=false
-                    if(!installed)toast("Update failed: ${e.message?:"unknown error"}")
-                }
-            }
-        }.start()
-    }
-    private fun installApk(apk:File){
-        try{
-            val uri=FileProvider.getUriForFile(this,"$packageName.fileprovider",apk)
-            val intent=Intent(Intent.ACTION_INSTALL_PACKAGE).apply{
-                data=uri
-                flags=Intent.FLAG_GRANT_READ_URI_PERMISSION
-                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE,true)
-                putExtra(Intent.EXTRA_RETURN_RESULT,true)
-            }
-            if(intent.resolveActivity(packageManager)!=null)startActivity(intent)
-            else{
-                val viewer=Intent(Intent.ACTION_VIEW).apply{
-                    data=uri
-                    type="application/vnd.android.package-archive"
-                    flags=Intent.FLAG_GRANT_READ_URI_PERMISSION
-                }
-                startActivity(viewer)
-            }
-        }catch(e:Exception){toast("Could not open installer: ${e.message?:"unknown error"}")}
-    }
+    // Retained only for compatibility with the legacy, unreachable menu
+    // helper. Offline builds intentionally perform no network update check.
+    private fun checkForUpdates(automatic:Boolean=false){ if(!automatic) toast("Updates are disabled in offline mode") }
     private fun showSipSetup() {
         navigationToken++
         balanceFetchGeneration++
@@ -2945,7 +2244,7 @@ class MainActivity : Activity() {
         val pass=maskedField("Password",draft?.third?:SipSecretStore.read(this@MainActivity)).apply{contentDescription="SIP password"}
         val smsApiKey=maskedField("09644 API key",SipSecretStore.readSmsApiKey(this@MainActivity))
         val smsSecretKey=maskedField("09644 secret key",SipSecretStore.readSmsSecret(this@MainActivity))
-        val transports=listOf("AUTO","UDP","TCP","TLS")
+        val transports=listOf("UDP","TCP","TLS")
         val transport=settingsSpinner(transports,p.getString("transport","UDP").let{transports.indexOf(it).coerceAtLeast(0)}) {}
 
         addCard(settingsCard("SIP account","Provider login used for every SIP call","CALLS"){
@@ -2957,7 +2256,7 @@ class MainActivity : Activity() {
             addView(pass,LinearLayout.LayoutParams(-1,dp(50)).apply{bottomMargin=dp(10)})
             addView(fieldLabel("Transport"))
             addView(transport,LinearLayout.LayoutParams(-1,dp(48)).apply{bottomMargin=dp(14)})
-             addView(button("Save account",blue){
+            addView(button("Save account",blue){
                 p.edit().putString("user",user.text.toString()).putString("domain",domain.text.toString())
                     .putString("transport",transport.selectedItem.toString()).apply()
                 val passwordSaved=SipSecretStore.write(this@MainActivity,pass.text.toString())
@@ -2973,9 +2272,8 @@ class MainActivity : Activity() {
                     toast("SIP details saved, but secure storage failed. Re-open Settings and save again.")
                 else
                     toast("SIP account saved. ShTalk connects only during a SIP call — incoming calls can be forwarded.")
-             },LinearLayout.LayoutParams(-1,dp(52)))
-             addView(button("Test SIP server latency",softSurface,ink){testSipServerLatency(domain.text.toString())},LinearLayout.LayoutParams(-1,dp(50)))
-         })
+            },LinearLayout.LayoutParams(-1,dp(52)))
+        })
 
         addCard(settingsCard("Provider balance","Read from your SIP provider panel","LIVE"){
             sipBalanceStatusView=label("Checking provider balance…",17f,accent,true).apply{
@@ -3035,29 +2333,6 @@ class MainActivity : Activity() {
             addView(label("Keypad feedback",13f,ink,true).apply{gravity=Gravity.START;setPadding(dp(2),0,0,dp(6))})
             addFeedbackToggle(this,"Keypad tone","keypad_tone",android.provider.Settings.System.DTMF_TONE_WHEN_DIALING)
             addFeedbackToggle(this,"Haptic feedback","keypad_haptic",android.provider.Settings.System.HAPTIC_FEEDBACK_ENABLED)
-            addFeedbackToggle(this,"One-hand mode","one_hand",android.provider.Settings.System.HAPTIC_FEEDBACK_ENABLED)
-        })
-
-        addCard(settingsCard("Contacts","Choose which account supplies Contacts","CONTACTS"){
-            val row=LinearLayout(this@MainActivity).apply{
-                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-                background=rounded(surface,14);setPadding(dp(12),0,dp(10),0)
-            }
-            row.addView(LinearLayout(this@MainActivity).apply{
-                orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_VERTICAL
-                addView(label("Google account contacts",13f,ink).apply{gravity=Gravity.START})
-                addView(label("Show contacts synced from Google only",11f,mutedInk).apply{gravity=Gravity.START})
-            },LinearLayout.LayoutParams(0,dp(58),1f))
-            row.addView(Switch(this@MainActivity).apply{
-                contentDescription="Google account contacts"
-                isChecked=googleContactsOnly()
-                setOnCheckedChangeListener{_,checked->
-                    getSharedPreferences("contact_filters",MODE_PRIVATE).edit().putBoolean("google_only",checked).apply()
-                    contactsSnapshot=null;contactsDirectoryLoaded=false;contactNameCache.clear()
-                    contactsBodyCache=null;renderedScreenKey=""
-                }
-            },LinearLayout.LayoutParams(-2,dp(52)))
-            addView(row,LinearLayout.LayoutParams(-1,dp(58)))
         })
 
         val gesturePrefs=getSharedPreferences("dialer_gestures",MODE_PRIVATE)
@@ -3083,25 +2358,6 @@ class MainActivity : Activity() {
             getSharedPreferences("sim_calls",MODE_PRIVATE).edit().putString("default_account",simChoices[position].second).apply()
         }
         addCard(settingsCard("SIM calls","Default line for SIM calls","SIM"){
-            val askRow=LinearLayout(this@MainActivity).apply{
-                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-                val bg=rounded(surface,14);bg.setStroke(dp(1),divider);background=bg
-                setPadding(dp(12),0,dp(10),0)
-            }
-            val askText=LinearLayout(this@MainActivity).apply{
-                orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_VERTICAL
-            }
-            askText.addView(label("Ask before calling",13f,ink).apply{gravity=Gravity.START},LinearLayout.LayoutParams(-2,-2))
-            askText.addView(label("Off: every Call button dials directly over SIP",11f,mutedInk).apply{gravity=Gravity.START},LinearLayout.LayoutParams(-2,-2))
-            askRow.addView(askText,LinearLayout.LayoutParams(0,dp(50),1f))
-            askRow.addView(Switch(this@MainActivity).apply{
-                contentDescription="Ask before calling"
-                isChecked=getSharedPreferences("sim_calls",MODE_PRIVATE).getBoolean("ask_before_call",true)
-                setOnCheckedChangeListener{_,checked->
-                    getSharedPreferences("sim_calls",MODE_PRIVATE).edit().putBoolean("ask_before_call",checked).apply()
-                }
-            },LinearLayout.LayoutParams(-2,dp(46)))
-            addView(askRow,LinearLayout.LayoutParams(-1,dp(50)).apply{bottomMargin=dp(12)})
             addView(fieldLabel("Default SIM"))
             addView(simSpinner,LinearLayout.LayoutParams(-1,dp(48)))
             if(simAccounts.isEmpty())addView(label("No SIM accounts detected. Android will choose the line.",12f,mutedInk).apply{
@@ -3148,22 +2404,6 @@ class MainActivity : Activity() {
                 try{startActivity(Intent(Intent.ACTION_VIEW,MediaStore.Audio.Media.EXTERNAL_CONTENT_URI).setType("audio/*"))}
                 catch(_:Exception){toast("No audio player available")}
             },LinearLayout.LayoutParams(-1,dp(50)))
-            addView(button("Check default dialer compatibility",softSurface,ink){
-                val roleManager=if(Build.VERSION.SDK_INT>=29)getSystemService(android.app.role.RoleManager::class.java) else null
-                val isDefault=roleManager?.isRoleHeld(android.app.role.RoleManager.ROLE_DIALER)==true
-                val handler=packageManager.resolveActivity(Intent(Intent.ACTION_DIAL),PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName.orEmpty()
-                val current=if(handler.isBlank())"No dialer handler found" else "Current dialer: $handler"
-                val state=if(isDefault)"ShTalk is default dialer" else "ShTalk is not default dialer"
-                android.app.AlertDialog.Builder(this@MainActivity).setTitle("Dialer compatibility").setMessage("$state\n$current\n\nCall links and ACTION_DIAL compatibility are available.")
-                    .setPositiveButton("Open default apps"){_,_->try{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}catch(_:Exception){openAppSettings()}}
-                    .setNegativeButton("Close",null).show().also{styleHistoryDialog(it)}
-            },LinearLayout.LayoutParams(-1,dp(50)))
-            addView(button("Export settings backup",softSurface,ink){exportSettingsBackup()},LinearLayout.LayoutParams(-1,dp(50)))
-            addView(button("View crash log",softSurface,ink){
-                val view=TextView(this@MainActivity).apply{setTextColor(ink);setPadding(dp(16),dp(12),dp(16),dp(12));text=CrashLogStore.read(this@MainActivity)}
-                android.app.AlertDialog.Builder(this@MainActivity).setTitle("Crash log").setView(ScrollView(this@MainActivity).apply{addView(view)})
-                    .setNeutralButton("Share"){_,_->CrashLogStore.share(this@MainActivity)}.setNegativeButton("Close",null).show().also{styleHistoryDialog(it)}
-            },LinearLayout.LayoutParams(-1,dp(50)))
         })
 
         root.addView(label("Made with Care By Sh Abir Banik",12f,mutedInk,true).apply{
@@ -3173,19 +2413,7 @@ class MainActivity : Activity() {
 
         val settingsScroll=ScrollView(this@MainActivity).apply{isFillViewport=true;setBackgroundColor(page);addView(root,android.view.ViewGroup.LayoutParams(-1,-2))}
         setContentView(settingsScroll);enter(settingsScroll,-1f)
-        // Avoid hidden WebView/network login on every settings open; it can
-        // hang indefinitely when the device is offline.
-        settingsScroll.post{setSipBalanceText("Balance lookup available when online")}
-    }
-    private fun testSipServerLatency(rawDomain:String){
-        val host=rawDomain.trim().removePrefix("sip:").removePrefix("sips:").substringBefore(';').substringBefore(':')
-        if(host.isBlank()){toast("Enter SIP server first");return}
-        toast("Testing SIP server…")
-        Thread{
-            val started=System.nanoTime()
-            val result=try{java.net.Socket().use{socket->socket.connect(java.net.InetSocketAddress(host,5060),3000)};"${(System.nanoTime()-started)/1_000_000} ms (UDP/TCP SIP port reachable)"}catch(_:Exception){try{java.net.Socket().use{socket->socket.connect(java.net.InetSocketAddress(host,5061),3000)};"${(System.nanoTime()-started)/1_000_000} ms (TLS SIP port reachable)"}catch(_:Exception){"Server unreachable"}}
-            runOnUiThread{android.app.AlertDialog.Builder(this).setTitle("SIP server latency").setMessage("$host\n$result").setPositiveButton("Close",null).show().also{styleHistoryDialog(it)}}
-        }.start()
+        settingsScroll.post{fetchSipBalance(user.text.toString(),pass.text.toString())}
     }
     private fun setSipBalanceText(text:String,amount:String?=null){
         // Cache a clean number; the provider panel sometimes returns "BDT 12.50".
@@ -3466,42 +2694,9 @@ class MainActivity : Activity() {
             sipStatusView?.setTextColor(color);mainSipStatusView?.setTextColor(color)
         }}
     }
-    /** Non-blocking name lookup for list rows. The bulk directory is filled on
-     *  a background thread, so building Recents never touches the provider on
-     *  the UI thread. */
-    private fun quickContactName(phone:String):String?{
-        if(phone.isBlank())return null
-        contactNameCache[phone]?.let{return it}
-        val key=digitsOnly(phone).takeLast(10)
-        if(key.length<6)return null
-        contactsDirectory[key]?.let{contactNameCache[phone]=it;return it}
-        return null
-    }
-    private fun ensureContactsDirectory(){
-        if(contactsDirectoryLoaded||contactsDirectoryLoading)return
-        if(checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED)return
-        contactsDirectoryLoading=true
-        Thread{
-            val map=HashMap<String,String>()
-            try{
-                contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,ContactsContract.CommonDataKinds.Phone.NUMBER),
-                    null,null,null)?.use{c->
-                    while(c.moveToNext()){
-                        val name=c.getString(0)?.takeIf{it.isNotBlank()} ?: continue
-                        val key=digitsOnly(c.getString(1).orEmpty()).takeLast(10)
-                        if(key.length>=7&&!map.containsKey(key))map[key]=name
-                    }
-                }
-            }catch(_:Exception){}
-            runOnUiThread{contactsDirectory=map;contactsDirectoryLoaded=true;contactsDirectoryLoading=false}
-        }.start()
-    }
     private fun contactNameFor(phone:String):String?{
-        if(phone.isBlank())return null
+        if(phone.isBlank()||checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED)return null
         if(contactNameCache.containsKey(phone))return contactNameCache[phone]
-        quickContactName(phone)?.let{return it}
-        if(checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED)return null
         val name=try{val uri=ContactsContract.PhoneLookup.CONTENT_FILTER_URI.buildUpon().appendPath(Uri.encode(phone)).build();contentResolver.query(uri,arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0)else null}}catch(_:Exception){null}
         contactNameCache[phone]=name
         return name
@@ -3527,35 +2722,7 @@ class MainActivity : Activity() {
         }
         try{view.setImageURI(uri)}catch(_:Exception){}
     }
-    /** Full-bleed caller photo without decoding a multi-megapixel bitmap: the
-     *  source is downsampled to the screen width before it is drawn. */
-    private fun loadContactPhotoScaled(view:ImageView,uri:Uri?,targetWidth:Int){
-        decodeContactPhotoScaled(uri,targetWidth)?.let{view.setImageBitmap(it);return}
-        try{view.setImageURI(uri)}catch(_:Exception){}
-    }
-    /** Shared, bounded decode used by the caller-photo foreground and blur
-     *  layers. Keeping one bitmap avoids a second decode during call setup. */
-    private fun decodeContactPhotoScaled(uri:Uri?,targetWidth:Int):android.graphics.Bitmap?{
-        if(uri==null)return null
-        val width=targetWidth.coerceAtLeast(dp(360))
-        if(Build.VERSION.SDK_INT>=28){
-            try{
-                val source=android.graphics.ImageDecoder.createSource(contentResolver,uri)
-                return android.graphics.ImageDecoder.decodeBitmap(source){decoder,info,_->
-                    val size=info.size
-                    if(size.width>width&&size.width>0){
-                        val height=(size.height.toLong()*width/size.width).toInt().coerceAtLeast(1)
-                        decoder.setTargetSize(width,height)
-                    }
-                    decoder.allocator=android.graphics.ImageDecoder.ALLOCATOR_HARDWARE
-                }
-            }catch(_:Exception){}
-        }
-        return try{
-            contentResolver.openInputStream(uri)?.use{android.graphics.BitmapFactory.decodeStream(it)}
-        }catch(_:Exception){null}
-    }
-    private fun clearContactCaches(){contactNameCache.clear();contactPhotoCache.clear();contactsSnapshot=null}
+    private fun clearContactCaches(){contactNameCache.clear();contactPhotoCache.clear()}
     private fun formatDuration(seconds:Int):String=String.format(java.util.Locale.getDefault(),"%02d:%02d",seconds/60,seconds%60)
     /** Samsung voice-mail style play/pause glyphs instead of text symbols. */
     private fun setRecordingIcon(button:TextView,playing:Boolean){
@@ -3743,9 +2910,13 @@ class MainActivity : Activity() {
                 setOnClickListener{if(recentsPage!=name){if(name=="Call Logs")stopRecordingPlayback();recentsPage=name;recentsBodyCache=null;renderedScreenKey="";showMain()}}
             },LinearLayout.LayoutParams(0,dp(48),1f))
         }
-        // Samsung's recordings sub-page is reached from the overflow menu and
-        // returns through its own toolbar back arrow, so no second tab strip
-        // dilutes the call-log geometry.
+        // Samsung Recents keeps the content toolbar clean; the recording
+        // page remains available from the overflow menu instead of adding a
+        // second tab strip that changes the call-log geometry.
+        if(recentsPage=="Call Recordings"){
+            body.addView(sectionTabs,LinearLayout.LayoutParams(-1,dp(38)))
+            body.addView(View(this).apply{setBackgroundColor(accent)},LinearLayout.LayoutParams(0,dp(2)).apply{width=dp(160);gravity=Gravity.END;marginStart=dp(8);marginEnd=dp(8)})
+        }
         // repairHistoryRows() patched the old flat-row layout. Samsung cards
         // now contain per-entry wrappers, so that patch would squeeze the last
         // wrapper to 72dp; the renderer already sets the correct geometry.
@@ -3783,7 +2954,7 @@ class MainActivity : Activity() {
                 gravity=Gravity.CENTER;background=rounded(accent,30);minWidth=dp(32);minHeight=dp(32)
             }
             summary.addView(countBadge)
-            body.addView(summary,LinearLayout.LayoutParams(-1,-2).apply{setMargins(dp(10),dp(12),dp(10),dp(6))})
+            body.addView(summary,LinearLayout.LayoutParams(-1,-2).apply{setMargins(dp(14),dp(12),dp(14),dp(6))})
             val recordingCards=ArrayList<View>()
             val recordingSearch=EditText(this).apply{
                 hint="Search recordings";isSingleLine=true;setText(recordingSearchQuery)
@@ -3801,7 +2972,7 @@ class MainActivity : Activity() {
                     override fun afterTextChanged(s:android.text.Editable?){}
                 })
             }
-            body.addView(recordingSearch,LinearLayout.LayoutParams(-1,dp(48)).apply{setMargins(dp(10),dp(6),dp(10),dp(8))})
+            body.addView(recordingSearch,LinearLayout.LayoutParams(-1,dp(48)).apply{setMargins(dp(14),dp(6),dp(14),dp(8))})
             if(recordings.isEmpty()){
                 val empty=LinearLayout(this).apply{
                     orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
@@ -3814,7 +2985,7 @@ class MainActivity : Activity() {
                 },LinearLayout.LayoutParams(dp(52),dp(52)))
                 empty.addView(label("No recordings yet",17f,ink,true).apply{gravity=Gravity.CENTER;setPadding(0,dp(12),0,dp(4))})
                 empty.addView(label("Your saved call recordings will appear here.",13f,mutedInk).apply{gravity=Gravity.CENTER})
-                body.addView(empty,LinearLayout.LayoutParams(-1,-2).apply{setMargins(dp(10),dp(18),dp(10),dp(12))})
+                body.addView(empty,LinearLayout.LayoutParams(-1,-2).apply{setMargins(dp(14),dp(18),dp(14),dp(12))})
             }
             var recordingGroup=""
             recordings.forEach{file->
@@ -3822,25 +2993,24 @@ class MainActivity : Activity() {
                 val midnight=java.util.Calendar.getInstance().apply{set(java.util.Calendar.HOUR_OF_DAY,0);set(java.util.Calendar.MINUTE,0);set(java.util.Calendar.SECOND,0);set(java.util.Calendar.MILLISECOND,0)}
                 val yesterday=java.util.Calendar.getInstance().apply{add(java.util.Calendar.DAY_OF_YEAR,-1);set(java.util.Calendar.HOUR_OF_DAY,0);set(java.util.Calendar.MINUTE,0);set(java.util.Calendar.SECOND,0);set(java.util.Calendar.MILLISECOND,0)}
                 val dateGroup=when{recorded.time>=midnight.timeInMillis->"Today";recorded.time>=yesterday.timeInMillis->"Yesterday";else->java.text.DateFormat.getDateInstance(java.text.DateFormat.LONG).format(recorded)}
-                if(dateGroup!=recordingGroup){recordingGroup=dateGroup;body.addView(label(dateGroup,13f,ink,true).apply{gravity=Gravity.START;setPadding(dp(28),dp(13),0,dp(5))},LinearLayout.LayoutParams(-1,dp(37)))}
+                if(dateGroup!=recordingGroup){recordingGroup=dateGroup;body.addView(label(dateGroup,14f,ink,true).apply{gravity=Gravity.START;setPadding(dp(8),dp(14),0,dp(8))},LinearLayout.LayoutParams(-1,dp(42)))}
                 val targetPart=file.nameWithoutExtension.removePrefix("SIP_").substringBeforeLast("_").takeIf{it!=file.nameWithoutExtension.removePrefix("SIP_")}.orEmpty()
                 val numberPart=normalizeSipTarget(targetPart)?:targetPart
                 val callerName=contactNameFor(numberPart)?:numberPart.ifBlank{"SIP call"}
                 val duration=try{val metadata=MediaMetadataRetriever();metadata.setDataSource(file.absolutePath);(metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.div(1000)?.toInt()?:0).also{metadata.release()}}catch(_:Exception){0}
-                val sizeText=when{file.length()>=1024L*1024L->String.format(java.util.Locale.getDefault(),"%.1f MB",file.length()/(1024f*1024f));file.length()>=1024L->"${file.length()/1024L} KB";else->"${file.length()} B"}
                  val item=LinearLayout(this).apply{
                      orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-                     setPadding(dp(18),dp(10),dp(18),dp(10))
+                     setPadding(dp(12),dp(10),dp(8),dp(10))
                      background=rounded(if(darkMode)0xff1d1d20.toInt() else Color.WHITE,22)
                      elevation=dp(1).toFloat()
                      tag="$callerName $numberPart ${file.name}"
                  }
                 val recordingPhoto=contactPhotoFor(numberPart)
                 val recordingAvatar=ImageView(this).apply{scaleType=ImageView.ScaleType.CENTER_CROP;setBackground(rounded(softSurface,40));clipToOutline=true;outlineProvider=ViewOutlineProvider.BACKGROUND;loadContactPhoto(this,recordingPhoto)}
-                if(recordingAvatar.drawable==null)item.addView(label(callerName.trim().firstOrNull()?.uppercase() ?: "?",14f,accent,true).apply{background=rounded(softSurface,40)},LinearLayout.LayoutParams(dp(36),dp(36))) else item.addView(recordingAvatar,LinearLayout.LayoutParams(dp(36),dp(36)))
-                val info=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(14),0,dp(4),0)}
-                info.addView(label(callerName,17f,ink,false).apply{gravity=Gravity.START;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
-                info.addView(label("$numberPart  ·  ${formatDuration(duration)}  ·  $sizeText",13f,mutedInk).apply{gravity=Gravity.START})
+                if(recordingAvatar.drawable==null)item.addView(label(callerName.trim().firstOrNull()?.uppercase() ?: "?",18f,accent,true).apply{background=rounded(softSurface,40)},LinearLayout.LayoutParams(dp(46),dp(46))) else item.addView(recordingAvatar,LinearLayout.LayoutParams(dp(46),dp(46)))
+                val info=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),0,dp(4),0)}
+                info.addView(label(callerName,15f,ink,true).apply{gravity=Gravity.START;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
+                info.addView(label("$numberPart  ·  ${formatDuration(duration)}",12f,mutedInk).apply{gravity=Gravity.START})
                 val timeline=SeekBar(this).apply{
                     max=(duration*1000).coerceAtLeast(1);progress=0;isClickable=true;isFocusable=true
                     minimumHeight=dp(24);setPadding(dp(5),0,dp(5),0)
@@ -3878,7 +3048,7 @@ class MainActivity : Activity() {
                 info.addView(timeline,LinearLayout.LayoutParams(-1,dp(26)))
                 item.addView(info,LinearLayout.LayoutParams(0,dp(78),1f))
                 val right=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;minimumWidth=dp(56)}
-                right.addView(label(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(recorded),13f,mutedInk))
+                right.addView(label(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(recorded),11f,mutedInk))
                 lateinit var playButton:TextView
                 playButton=button("",Color.TRANSPARENT,accent){toggleRecording(file,playButton,timeline)}.apply{contentDescription="Play recording for $callerName";setRecordingIcon(this,false)}
                 right.addView(playButton,LinearLayout.LayoutParams(dp(42),dp(42)))
@@ -3896,7 +3066,7 @@ class MainActivity : Activity() {
                  item.addView(right)
                  recordingCards.add(item)
                  if(recordingSearchQuery.isNotBlank()&&!item.tag.toString().contains(recordingSearchQuery,true))item.visibility=View.GONE
-                 body.addView(item,LinearLayout.LayoutParams(-1,dp(112)).apply{setMargins(dp(10),dp(4),dp(10),dp(4))})
+                 body.addView(item,LinearLayout.LayoutParams(-1,dp(112)).apply{setMargins(dp(12),dp(4),dp(12),dp(4))})
             }
             return
         }
@@ -3941,9 +3111,9 @@ class MainActivity : Activity() {
                 val detailDirIcon=when(t){CallLog.Calls.INCOMING_TYPE->R.drawable.phone_recents_ic_calltype_received;CallLog.Calls.MISSED_TYPE->R.drawable.phone_recents_ic_calltype_missed;CallLog.Calls.REJECTED_TYPE->R.drawable.phone_recents_ic_calltype_declined;else->R.drawable.phone_recents_ic_calltype_sent}
                 detailDir.addView(ImageView(this).apply{setImageResource(detailDirIcon);scaleType=ImageView.ScaleType.CENTER_INSIDE;contentDescription=kind},LinearLayout.LayoutParams(dp(16),dp(16)).apply{rightMargin=dp(6)})
                 detailDir.addView(label(kind,12f,mutedInk).apply{gravity=Gravity.START;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
-                 text.addView(detailDir)
-                 item.addView(text,LinearLayout.LayoutParams(0,dp(56),1f))
-                 val right=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;minimumWidth=dp(56)}
+                text.addView(detailDir)
+                item.addView(text,LinearLayout.LayoutParams(0,dp(56),1f))
+                val right=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;minimumWidth=dp(56)}
                 right.addView(label(whenText,11f,mutedInk))
                 right.addView(ImageButton(this).apply{
                     setImageResource(R.drawable.phone_keypad_ic_call)
@@ -3994,10 +3164,6 @@ class MainActivity : Activity() {
         data class Entry(val number:String,val name:String,val date:Long,val kind:String,val sip:Boolean,val count:Int=1)
         val entries=mutableListOf<Entry>()
         callLogVisibleEntries.clear()
-        // Populate the number->name directory off the UI thread. Rows below
-        // only do map lookups, so opening Recents is instant even with a large
-        // contact list.
-        ensureContactsDirectory()
         val simHistoryAllowed=checkSelfPermission(Manifest.permission.READ_CALL_LOG)==PackageManager.PERMISSION_GRANTED
         if(!simHistoryAllowed&&!callLogPermissionAsked){
             callLogPermissionAsked=true
@@ -4009,20 +3175,19 @@ class MainActivity : Activity() {
         }
         val (type,where)=when(callFilter){"Missed"->CallLog.Calls.MISSED_TYPE to "${CallLog.Calls.TYPE}=?";"Rejected"->CallLog.Calls.REJECTED_TYPE to "${CallLog.Calls.TYPE}=?";"Outgoing"->CallLog.Calls.OUTGOING_TYPE to "${CallLog.Calls.TYPE}=?";"Incoming"->CallLog.Calls.INCOMING_TYPE to "${CallLog.Calls.TYPE}=?";else->0 to null}
         if(simHistoryAllowed)try{contentResolver.query(CallLog.Calls.CONTENT_URI,arrayOf(CallLog.Calls.CACHED_NAME,CallLog.Calls.NUMBER,CallLog.Calls.TYPE,CallLog.Calls.DATE),where,if(where!=null)arrayOf(type.toString())else null,CallLog.Calls.DATE+" DESC")?.use{c->while(c.moveToNext()){
-            val raw=c.getString(1).orEmpty();val num=normalizeSipTarget(raw)?:raw;val name=c.getString(0)?.takeIf{it.isNotBlank()}?:quickContactName(num)?:num
+            val raw=c.getString(1).orEmpty();val num=normalizeSipTarget(raw)?:raw;val name=c.getString(0)?.takeIf{it.isNotBlank()}?:contactNameFor(num)?:num
             if(num.isNotBlank()&&(queryText.isBlank()||"$name $num".contains(queryText,true)||t9(name).contains(t9(queryText))))entries.add(Entry(num,name,c.getLong(3),when(c.getInt(2)){CallLog.Calls.INCOMING_TYPE->"Incoming";CallLog.Calls.MISSED_TYPE->"Missed";CallLog.Calls.REJECTED_TYPE->"Rejected";else->"Outgoing"},false))
         }}}catch(_:Exception){}
-        if(callFilter=="All"||callFilter=="Outgoing")getSharedPreferences("sip_recents",MODE_PRIVATE).getStringSet("calls",emptySet()).orEmpty().forEach{rawEntry->val p=rawEntry.split('|');val raw=p.firstOrNull().orEmpty();val num=normalizeSipTarget(raw)?:raw;val time=p.getOrNull(1)?.toLongOrNull()?:0L;val name=quickContactName(num)?:num;if(num.isNotBlank()&&(queryText.isBlank()||"$name $num".contains(queryText,true)))entries.add(Entry(num,name,time,"Outgoing",true))}
+        if(callFilter=="All"||callFilter=="Outgoing")getSharedPreferences("sip_recents",MODE_PRIVATE).getStringSet("calls",emptySet()).orEmpty().forEach{rawEntry->val p=rawEntry.split('|');val raw=p.firstOrNull().orEmpty();val num=normalizeSipTarget(raw)?:raw;val time=p.getOrNull(1)?.toLongOrNull()?:0L;val name=contactNameFor(num)?:num;if(num.isNotBlank()&&(queryText.isBlank()||"$name $num".contains(queryText,true)))entries.add(Entry(num,name,time,"Outgoing",true))}
         // Show the complete history. Older builds capped this at 100 rows and
         // hid the rest; Samsung's dialer virtualizes its list, but ShTalk's
         // scrollable list must not silently drop calls.
         entries.sortByDescending{it.date}
         if(entries.isEmpty()){body.addView(label("No recent calls",15f,mutedInk));return}
-        val visibleEntries=entries.take(100)
         val dayFmt=java.text.SimpleDateFormat("yyyyMMdd",java.util.Locale.getDefault())
         // One row per normalized person/number per day. This keeps duplicate
         // calls compact while preserving the complete history on click.
-        val compact=visibleEntries.groupBy{dayFmt.format(java.util.Date(it.date))+"|"+it.number.filter(Char::isDigit)}.values.map{g->val latest=g.maxBy{it.date};latest.copy(count=g.size,sip=g.any{it.sip})}.sortedByDescending{it.date}
+        val compact=entries.groupBy{dayFmt.format(java.util.Date(it.date))+"|"+it.number.filter(Char::isDigit)}.values.map{g->val latest=g.maxBy{it.date};latest.copy(count=g.size,sip=g.any{it.sip})}.sortedByDescending{it.date}
         val grouped=compact.groupBy{dayFmt.format(java.util.Date(it.date))}
         compact.firstOrNull{it.kind=="Missed"}?.let{missed->
             val alertKey="${dayFmt.format(java.util.Date(missed.date))}|${missed.number.filter(Char::isDigit)}|${missed.count}"
@@ -4036,11 +3201,7 @@ class MainActivity : Activity() {
             val date=java.util.Date(dayEntries.first().date);val cal=java.util.Calendar.getInstance();val today=cal.clone() as java.util.Calendar;today.set(java.util.Calendar.HOUR_OF_DAY,0);today.set(java.util.Calendar.MINUTE,0);today.set(java.util.Calendar.SECOND,0);today.set(java.util.Calendar.MILLISECOND,0);val yesterday=today.clone() as java.util.Calendar;yesterday.add(java.util.Calendar.DAY_OF_YEAR,-1)
             val heading=when{date.time>=today.timeInMillis->"Today";date.time>=yesterday.timeInMillis->"Yesterday";else->java.text.DateFormat.getDateInstance(java.text.DateFormat.FULL).format(date)}
             body.addView(label(heading,13f,mutedInk,true).apply{gravity=Gravity.START;setPadding(dp(18),dp(14),dp(18),dp(5))},LinearLayout.LayoutParams(-1,dp(38)).apply{topMargin=dp(6)})
-            // Samsung's call-log card sits 10dp inside the recycler and uses
-            // call_log_list_item_padding_horizontal = 18dp. With no extra row
-            // padding the type icon lands at 28dp and the name at 60dp from
-            // the screen edge, exactly like the stock dialer.
-            val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(18),0,dp(18),0);background=rounded(if(darkMode)0xff17171a.toInt() else Color.WHITE,28)}
+            val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(14),dp(4),dp(14),dp(4));background=rounded(if(darkMode)0xff17171a.toInt() else Color.WHITE,28)}
             dayEntries.forEachIndexed{index,e->
                 val entryKey="${e.number}|${e.date}"
                 // Track this row so the select-mode "All" checkbox and delete
@@ -4077,12 +3238,7 @@ class MainActivity : Activity() {
                         addView(revealIcon,FrameLayout.LayoutParams(dp(30),dp(30),Gravity.CENTER_VERTICAL or Gravity.START).apply{leftMargin=dp(17)})
                         addView(revealLabel,FrameLayout.LayoutParams(-2,dp(30),Gravity.CENTER_VERTICAL or Gravity.START).apply{leftMargin=dp(53)})
                     }
-                    val row=LinearLayout(this).apply{
-                        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-                        isClickable=true;isFocusable=true;contentDescription="Expand call ${e.name}"
-                        setPadding(0,0,0,0)
-                        background=RippleDrawable(ColorStateList.valueOf(if(darkMode)0x29FFFFFF else 0x1A000000),ColorDrawable(if(darkMode)0xff17171a.toInt() else Color.WHITE),null)
-                        setOnClickListener{
+                    val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;isClickable=true;isFocusable=true;contentDescription="Expand call ${e.name}";setPadding(0,dp(4),0,dp(4));setBackgroundColor(if(darkMode)0xff17171a.toInt() else Color.WHITE);setOnClickListener{
                         if(callLogSelectMode){
                             // Tap toggles this row's selection while selecting.
                             if(selectedCallLogs.containsKey(entryKey))selectedCallLogs.remove(entryKey) else selectedCallLogs[entryKey]=Triple(e.number,e.date,e.sip)
@@ -4153,10 +3309,6 @@ class MainActivity : Activity() {
                             longPressFired=false
                             rowSwipeGestureActive=true
                             view.postDelayed(longPressAction,android.view.ViewConfiguration.getLongPressTimeout().toLong())
-                            
-                            // Samsung 1:1 row tap scale animation
-                            view.animate().cancel()
-                            view.animate().scaleX(0.95f).scaleY(0.95f).setDuration(50).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator()).start()
                             true
                         }
                         android.view.MotionEvent.ACTION_MOVE->{
@@ -4164,14 +3316,6 @@ class MainActivity : Activity() {
                             // ANY movement means the user is scrolling or
                             // dragging. Cancel immediately — waiting for the
                             // usual touch slop let slow drags fire a long press
-                            // before the slop was ever crossed.
-                            if(dx!=0f||dy!=0f)view.removeCallbacks(longPressAction)
-                            
-                            // Reset scale when scrolling or swiping
-                            if(kotlin.math.abs(dx)>dp(8)||kotlin.math.abs(dy)>dp(8)){
-                                view.animate().cancel()
-                                view.animate().scaleX(1f).scaleY(1f).setDuration(250).setInterpolator(samsungSwipeInterpolator).start()
-                            }
                             // before the slop was ever crossed.
                             if(dx!=0f||dy!=0f)view.removeCallbacks(longPressAction)
                             if(kotlin.math.abs(dx)>dp(8)&&kotlin.math.abs(dx)>kotlin.math.abs(dy)*1.2f){
@@ -4239,7 +3383,7 @@ class MainActivity : Activity() {
                             setImageResource(if(chosen)R.drawable.calllog_ic_checked else R.drawable.calllog_ic_unchecked)
                             imageTintList=ColorStateList.valueOf(if(chosen)accent else mutedInk)
                             scaleType=ImageView.ScaleType.CENTER_INSIDE;contentDescription=if(chosen)"Selected" else "Not selected"
-                        },LinearLayout.LayoutParams(dp(24),dp(24)).apply{leftMargin=dp(16);gravity=Gravity.CENTER_VERTICAL})
+                        },LinearLayout.LayoutParams(dp(24),dp(24)).apply{leftMargin=if(callLogSelectMode)dp(20) else dp(14);gravity=Gravity.CENTER_VERTICAL})
                     }
                     // Match Samsung's measured call-log metrics exactly: the
                     // direction icon sits 28dp from the screen edge (card margin
@@ -4247,23 +3391,18 @@ class MainActivity : Activity() {
                     // 15dp gap, so the name starts at 60dp — same as the stock
                     // dialer (measured: icon x=79px, text x=169px @ dx450).
                     val directionIcon=when(e.kind){"Missed"->R.drawable.phone_recents_ic_calltype_missed;"Rejected"->R.drawable.phone_recents_ic_calltype_declined;"Incoming"->R.drawable.phone_recents_ic_calltype_received;else->R.drawable.phone_recents_ic_calltype_sent}
-                    row.addView(ImageView(this).apply{setImageResource(directionIcon);scaleType=ImageView.ScaleType.CENTER_INSIDE;contentDescription=e.kind},LinearLayout.LayoutParams(dp(17),dp(17)).apply{leftMargin=if(callLogSelectMode)dp(16) else 0;gravity=Gravity.CENTER_VERTICAL})
+                    row.addView(ImageView(this).apply{setImageResource(directionIcon);scaleType=ImageView.ScaleType.CENTER_INSIDE;contentDescription=e.kind},LinearLayout.LayoutParams(dp(17),dp(17)).apply{leftMargin=if(callLogSelectMode)dp(6) else dp(4);gravity=Gravity.CENTER_VERTICAL})
                     val info=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(15),0,dp(8),0)}
-                    info.addView(label(e.name+if(e.count>1)" (${e.count})" else "",if(expandedNow)21f else 17f,if(e.kind=="Missed")missedInk else ink,false).apply{gravity=Gravity.START or Gravity.CENTER_VERTICAL;includeFontPadding=false;typeface=uiRegular;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
+                    info.addView(label(e.name+if(e.count>1)" (${e.count})" else "",if(expandedNow)21f else 17f,if(e.kind=="Missed")missedInk else ink,false).apply{gravity=Gravity.START or Gravity.CENTER_VERTICAL;includeFontPadding=false;typeface=brandTypeface;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
                     if(expandedNow){
                         info.addView(label("Mobile ${e.number}",13f,ink,false).apply{gravity=Gravity.START;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
                         info.addView(Space(this),LinearLayout.LayoutParams(1,dp(12)))
                         info.addView(label(if(e.sip)"SIP call · ${e.kind}" else e.kind+" call",13f,if(e.kind=="Missed")missedInk else mutedInk,false).apply{gravity=Gravity.START;typeface=brandTypeface})
                     }
-                    val rowHeight=if(expandedNow)dp(92) else dp(52)
-                    if(expandedNow) info.addView(label(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(e.date)),13f,if(e.kind=="Missed")missedInk else mutedInk,false).apply{gravity=Gravity.START;typeface=uiRegular})
+                    val rowHeight=if(expandedNow)dp(94) else dp(52)
+                    if(expandedNow) info.addView(label(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(e.date)),13f,if(e.kind=="Missed")missedInk else mutedInk,false).apply{gravity=Gravity.START;typeface=brandTypeface})
                     row.addView(info,LinearLayout.LayoutParams(0,rowHeight,1f))
-                    val rightWrap = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                    }
-                    if(!expandedNow) rightWrap.addView(label(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(e.date)),13f,if(e.kind=="Missed")missedInk else mutedInk,false).apply{gravity=Gravity.END or Gravity.CENTER_VERTICAL;includeFontPadding=false;typeface=uiRegular})
-                    row.addView(rightWrap,LinearLayout.LayoutParams(-2,-2).apply{rightMargin=0;gravity=Gravity.CENTER_VERTICAL})
+                    if(!expandedNow) row.addView(label(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(e.date)),13f,if(e.kind=="Missed")missedInk else mutedInk,false).apply{gravity=Gravity.END or Gravity.CENTER_VERTICAL;includeFontPadding=false;typeface=brandTypeface},LinearLayout.LayoutParams(-2,-2).apply{rightMargin=dp(18);gravity=Gravity.CENTER_VERTICAL})
                     if(expandedNow){
                         val photo=contactPhotoFor(e.number) ?: e.number.takeIf{it.startsWith("01")}
                             ?.let{contactPhotoFor("+88$it")}
@@ -4271,28 +3410,24 @@ class MainActivity : Activity() {
                         if(avatar.drawable==null)row.addView(label(e.name.trim().firstOrNull()?.uppercase()?:"?",14f,accent,true).apply{gravity=Gravity.CENTER;background=rounded(softSurface,40)},LinearLayout.LayoutParams(dp(44),dp(44)).apply{rightMargin=dp(3)}) else row.addView(avatar,LinearLayout.LayoutParams(dp(44),dp(44)).apply{rightMargin=dp(3)})
                     }
                     swipeLayer.addView(row,FrameLayout.LayoutParams(-1,-1))
-                    wrap.addView(swipeLayer,LinearLayout.LayoutParams(-1,if(expandedNow)dp(100) else dp(52)))
+                    wrap.addView(swipeLayer,LinearLayout.LayoutParams(-1,if(expandedNow)dp(100) else dp(54)))
                     // Samsung's expanded call row shows four labelled actions
                     // with the same icon colours as its Contacts quick actions.
                     val quick=samsungQuickActions(listOf(
                         Triple(R.drawable.b5_cover_phone_logs_ic_sent,"Call",0xff11a85f.toInt()),
-                        Triple(R.drawable.ic_whatsapp,"WhatsApp",0xff25D366.toInt()),
-                         Triple(R.drawable.b5_cover_phone_logs_ic_sent_msg,"Message",0xff31a5f3.toInt()),
-                         Triple(R.drawable.b5_cover_phone_logs_ic_sent_vcall,"Video call",0xff11a85f.toInt()),
-                         Triple(R.drawable.ic_call_record,"Recording",accent),
-                         Triple(R.drawable.call_history_add_tag,"Call history",mutedInk)
+                        Triple(R.drawable.b5_cover_phone_logs_ic_sent_msg,"Message",0xff31a5f3.toInt()),
+                        Triple(R.drawable.b5_cover_phone_logs_ic_sent_vcall,"Video call",0xff11a85f.toInt()),
+                        Triple(R.drawable.call_history_add_tag,"Call history",mutedInk)
                     )){action->when(action){
                         "Call history"->showSamsungCallHistoryDetail(e.number)
-                        "WhatsApp"->openWhatsApp(e.number)
-                         "Message"->openSms(e.number)
-                         "Video call"->toast("Video calling is not available in ShTalk")
-                         "Recording"->openHistoryRecordings(e.number)
+                        "Message"->openSms(e.number)
+                        "Video call"->toast("Video calling is not available in ShTalk")
                         else->{number=e.number;showCallChooser()}
                     }}
                     quick.visibility=if(expandedNow)View.VISIBLE else View.GONE
                     // Cancel the call-card padding so the action bar reaches the
                     // same full card edges Samsung uses.
-                    wrap.addView(quick,LinearLayout.LayoutParams(-1,dp(86)).apply{leftMargin=-dp(18);rightMargin=-dp(18)})
+                    wrap.addView(quick,LinearLayout.LayoutParams(-1,dp(86)).apply{leftMargin=-dp(14);rightMargin=-dp(14)})
                     // Samsung separates call-log rows with a subtle 1dp
                     // outline-low hairline (sesl_list_divider_color =
                     // basic_token_sys_outline_low = #3a3a3d / #e4e4e7).
@@ -4376,40 +3511,23 @@ class MainActivity : Activity() {
             body.addView(button("Open app settings",softSurface,ink){openAppSettings()},LinearLayout.LayoutParams(dp(190),dp(48)))
             return
         }
-        ensureContactsDirectory()
         val generation=++contactsLoadGeneration
         val filter=queryText
-        // A cached snapshot makes every later search keystroke a pure
-        // in-memory filter instead of another full contacts-provider scan.
-        contactsSnapshot?.let{snap->
-            renderContactsSnapshot(snap,filter)
-            return
-        }
         body.addView(label("Loading contacts…",14f,mutedInk).apply{setPadding(0,dp(30),0,0)})
         Thread{
             val items=mutableListOf<ContactEntry>()
             try {
-                val googleIds=if(googleContactsOnly()){
-                    val ids=HashSet<Long>()
-                    contentResolver.query(
-                        ContactsContract.RawContacts.CONTENT_URI,
-                        arrayOf(ContactsContract.RawContacts.CONTACT_ID),
-                        "${ContactsContract.RawContacts.ACCOUNT_TYPE}=?",
-                        arrayOf("com.google"),null
-                    )?.use{cur->while(cur.moveToNext())ids.add(cur.getLong(0))}
-                    ids
-                }else null
                 contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                     arrayOf(ContactsContract.CommonDataKinds.Phone.CONTACT_ID,ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,ContactsContract.CommonDataKinds.Phone.NUMBER,ContactsContract.Contacts.PHOTO_THUMBNAIL_URI),
                     null,null,ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME+" COLLATE NOCASE")?.use{cur->
                     val seen=HashSet<Long>()
                     while(cur.moveToNext()){
                         val id=cur.getLong(0)
-                        if(googleIds!=null&&!googleIds.contains(id))continue
                         val name=cur.getString(1)?.takeIf{it.isNotBlank()}?:"Unknown"
                         val num=cur.getString(2).orEmpty()
                         val photo=cur.getString(3)
                         if(!seen.add(id))continue
+                        if(filter.isNotBlank() && !"$name $num".contains(filter,true) && !t9(name).contains(t9(filter)) && !t9(num).contains(t9(filter))) continue
                         items.add(ContactEntry(id,name,num,photo))
                     }
                 }
@@ -4456,39 +3574,27 @@ class MainActivity : Activity() {
                     if(cur.moveToFirst()){profileName=cur.getString(0).orEmpty();profilePhoto=cur.getString(1)}
                 }
             }catch(_:Exception){}
-            val snapshot=ContactsSnapshot(
-                items,
-                favouriteNames.entries.map{it.key to it.value},
-                favouritePhotos,
-                profileName,
-                profilePhoto
-            )
+            val resultItems=items
+            val resultFavourites=favouriteNames.entries.map{it.key to it.value}
+            val resultFavouritePhotos=favouritePhotos
+            val resultProfileName=profileName
+            val resultProfilePhoto=profilePhoto
             runOnUiThread{
                 // Drop stale results from an earlier query/typing burst.
                 if(generation!=contactsLoadGeneration||tab!="Contacts"||!mainVisible)return@runOnUiThread
-                contactsSnapshot=snapshot
-                renderContactsSnapshot(snapshot,filter)
+                contactEntries=resultItems;contactRenderIndex=0;contactRenderLetter="";contactCard=null
+                collapseExpandedContactRow=null
+                body.removeAllViews()
+                if(resultFavourites.isNotEmpty())addFavouritesCarousel(resultFavourites,resultFavouritePhotos)
+                addProfileRow(resultProfileName,resultProfilePhoto)
+                addGroupsRow()
+                if(resultItems.isEmpty()){
+                    body.addView(label("No contacts found",15f,mutedInk).apply{gravity=Gravity.CENTER;setPadding(0,dp(40),0,0)})
+                }else{
+                    appendContactRows(60)
+                }
             }
         }.start()
-    }
-    private fun renderContactsSnapshot(snapshot:ContactsSnapshot,filter:String){
-        val items=filterContacts(snapshot.items,filter)
-        contactEntries=items;contactRenderIndex=0;contactRenderLetter="";contactCard=null
-        collapseExpandedContactRow=null
-        body.removeAllViews()
-        if(snapshot.favourites.isNotEmpty())addFavouritesCarousel(snapshot.favourites,snapshot.favouritePhotos)
-        addProfileRow(snapshot.profileName,snapshot.profilePhoto)
-        addGroupsRow()
-        if(items.isEmpty()){
-            body.addView(label("No contacts found",15f,mutedInk).apply{gravity=Gravity.CENTER;setPadding(0,dp(40),0,0)})
-        }else{
-            appendContactRows(60)
-        }
-    }
-    private fun filterContacts(items:List<ContactEntry>,filter:String):List<ContactEntry>{
-        if(filter.isBlank())return items
-        val filterT9=t9(filter)
-        return items.filter{entry->"${entry.name} ${entry.number}".contains(filter,true)||t9(entry.name).contains(filterT9)||t9(entry.number).contains(filterT9)}
     }
     private fun digitsOnly(s:String):String=s.filter{it.isDigit()}
     private fun contactsCardBg():GradientDrawable=rounded(if(darkMode)0xff17171a.toInt() else Color.WHITE,20)
@@ -4561,17 +3667,14 @@ class MainActivity : Activity() {
                 if(letter!=contactRenderLetter){
                     contactRenderLetter=letter
                     val col=mutedInk
-                    // Samsung's contact list runs edge to edge; the section
-                    // letter sits 18dp from the screen edge (not inside a card).
-                    body.addView(label(letter,13f,col,true).apply{gravity=Gravity.START;setPadding(dp(18),dp(13),0,dp(5))},LinearLayout.LayoutParams(-1,dp(37)))
-                    val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.TRANSPARENT)}
-                    body.addView(card,LinearLayout.LayoutParams(-1,-2))
+                    body.addView(label(letter,13f,col,true).apply{gravity=Gravity.START;setPadding(dp(18),dp(10),0,dp(4))},LinearLayout.LayoutParams(-1,dp(36)).apply{setMargins(dp(10),0,dp(10),0)})
+                    val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=contactsCardBg()}
+                    body.addView(card,LinearLayout.LayoutParams(-1,-2).apply{setMargins(dp(10),0,dp(10),dp(6))})
                     contactCard=card
                 }
                 val card=contactCard
                 if(card==null){added++;continue}
-                // Samsung insets the row divider to the text column (68dp).
-                if(card.childCount>0)card.addView(View(this).apply{setBackgroundColor(divider)},LinearLayout.LayoutParams(-1,dp(1)).apply{leftMargin=dp(68)})
+                if(card.childCount>0)card.addView(View(this).apply{setBackgroundColor(if(darkMode)0xff2b2b2e.toInt() else 0xffe8e8e8.toInt())},LinearLayout.LayoutParams(-1,dp(1)).apply{leftMargin=dp(52)})
                 card.addView(contactRowView(c),LinearLayout.LayoutParams(-1,android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
                 added++
             }
@@ -4663,7 +3766,7 @@ class MainActivity : Activity() {
             else->{number=c.number;showCallChooser()}
         }}
         quick.visibility=if(expanded)View.VISIBLE else View.GONE
-        wrapper.addView(quick,LinearLayout.LayoutParams(-1,dp(86)))
+        wrapper.addView(quick,LinearLayout.LayoutParams(-1,dp(86)).apply{leftMargin=-dp(18);rightMargin=-dp(18)})
         return wrapper
     }
     private fun attachContactSwipe(
@@ -4691,22 +3794,12 @@ class MainActivity : Activity() {
                     longPressCancelled=false
                     rowSwipeGestureActive=true
                     longPressHandler.postDelayed(longPressAction,android.view.ViewConfiguration.getLongPressTimeout().toLong())
-                    
-                    // Samsung 1:1 contact tap scale animation
-                    view.animate().cancel()
-                    view.animate().scaleX(0.95f).scaleY(0.95f).setDuration(50).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator()).start()
-                    
                     false
                 }
                 android.view.MotionEvent.ACTION_MOVE->{
                     if(event.rawX!=downX||event.rawY!=downY){longPressCancelled=true;longPressHandler.removeCallbacks(longPressAction)}
                     val dx=event.rawX-downX
                     val dy=event.rawY-downY
-                    
-                    if(kotlin.math.abs(dx)>dp(8)||kotlin.math.abs(dy)>dp(8)){
-                        view.animate().cancel()
-                        view.animate().scaleX(1f).scaleY(1f).setDuration(250).setInterpolator(samsungSwipeInterpolator).start()
-                    }
                     if(kotlin.math.abs(dx)>dp(8)&&kotlin.math.abs(dx)>kotlin.math.abs(dy)*1.2f){
                         dragging=true
                         view.parent?.requestDisallowInterceptTouchEvent(true)
@@ -4730,9 +3823,6 @@ class MainActivity : Activity() {
                     }else false
                 }
                 android.view.MotionEvent.ACTION_UP->{
-                    view.animate().cancel()
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(250L).setInterpolator(samsungSwipeInterpolator).start()
-                    
                     longPressCancelled=true;longPressHandler.removeCallbacks(longPressAction)
                     rowSwipeGestureActive=false
                     view.parent?.requestDisallowInterceptTouchEvent(false)
@@ -4751,9 +3841,6 @@ class MainActivity : Activity() {
                     true
                 }
                 android.view.MotionEvent.ACTION_CANCEL->{
-                    view.animate().cancel()
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(250L).setInterpolator(samsungSwipeInterpolator).start()
-                    
                     longPressCancelled=true;longPressHandler.removeCallbacks(longPressAction)
                     rowSwipeGestureActive=false
                     view.parent?.requestDisallowInterceptTouchEvent(false)
@@ -4779,14 +3866,6 @@ class MainActivity : Activity() {
                     startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply{type="audio/*";putExtra(Intent.EXTRA_STREAM,uri);addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)},"Share recording"))
                 }catch(_:Exception){toast("Could not share recording")}
             }.setNegativeButton("Cancel",null).show().also{styleHistoryDialog(it)}
-    }
-    private fun exportSettingsBackup(){
-        try{
-            val names=listOf("ui","dialer","sim_calls","dialer_gestures","contact_filters","sms_templates","recording_settings")
-            val root=JSONObject().apply{put("format","shtalk-settings-v1");put("createdAt",System.currentTimeMillis());names.forEach{name->val out=JSONObject();getSharedPreferences(name,MODE_PRIVATE).all.forEach{(key,value)->when(value){is String->out.put(key,value);is Boolean->out.put(key,value);is Int->out.put(key,value);is Long->out.put(key,value);is Float->out.put(key,value);is Set<*>->out.put(key,JSONArray(value.toList()))}};put(name,out)}}
-            val file=File(cacheDir,"shtalk-settings-${System.currentTimeMillis()}.json");file.writeText(root.toString(2));val uri=FileProvider.getUriForFile(this,"${packageName}.fileprovider",file)
-            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply{type="application/json";putExtra(Intent.EXTRA_STREAM,uri);addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)},"Export ShTalk settings"))
-        }catch(_:Exception){toast("Could not export settings")}
     }
     private fun hideDialKeyboard(){
         (getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager)
@@ -4878,27 +3957,9 @@ class MainActivity : Activity() {
                         }
                     }
                 }catch(_:Exception){}
-                // The Contacts provider can briefly return an empty cursor
-                // while its process is warming or after a tab recreation.
-                // Reuse the already-loaded Contacts cache so T9 never appears
-                // blank during that window.
-                if(rows.isEmpty()){
-                    val queryT9=t9(query); val queryDigits=query.filter{it.isDigit()}
-                    contactEntries.asSequence()
-                        .filter{t9(it.name).contains(queryT9)||it.number.filter(Char::isDigit).contains(queryDigits)}
-                        .take(40)
-                        .forEach{rows.add(T9Contact(it.name,it.number,it.number.filter(Char::isDigit),it.photo))}
-                }
                 runOnUiThread{
-                    if(generation!=t9SearchGeneration||query!=number||keypadT9View!==target)return@runOnUiThread
-                    val wasEmpty = target.childCount == 0
+                    if(generation!=t9SearchGeneration||query!=number||keypadT9View!==target||!target.isAttachedToWindow)return@runOnUiThread
                     renderT9Matches(target,rows)
-                    if (wasEmpty && rows.isNotEmpty()) {
-                        // Samsung T9 expansion reveal animation
-                        target.translationY = -dp(50).toFloat()
-                        target.alpha = 0f
-                        target.animate().translationY(0f).alpha(1f).setDuration(250).setInterpolator(samsungSwipeInterpolator).start()
-                    }
                 }
             },"ShTalkT9Search").start()
         }
@@ -5022,25 +4083,6 @@ class MainActivity : Activity() {
             }.setNegativeButton("Cancel",null).show().also{styleHistoryDialog(it)}
     }
     private fun openSms(phone:String){ showSmsComposer(phone) }
-    /** Opens the WhatsApp chat for this number. Keeps the local 01… form but
-     *  adds the 88 country code when WhatsApp expects an international number. */
-    private fun openWhatsApp(phone:String){
-        val digits=phone.filter(Char::isDigit)
-        if(digits.isBlank()){toast("No number for WhatsApp");return}
-        val intl=when{
-            digits.startsWith("880")->digits
-            digits.startsWith("0")&&digits.length==11->"88$digits"
-            digits.length==10&&digits.startsWith("1")->"880$digits"
-            else->digits
-        }
-        val appIntent=Intent(Intent.ACTION_VIEW,Uri.parse("whatsapp://send?phone=$intl")).apply{
-            setPackage("com.whatsapp")
-        }
-        try{startActivity(appIntent);return}catch(_:Exception){}
-        try{
-            startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://wa.me/$intl")))
-        }catch(_:Exception){toast("WhatsApp is not installed")}
-    }
 
     private fun closeSmsComposer(){
         smsComposerOpen=false
@@ -5337,34 +4379,6 @@ class MainActivity : Activity() {
                 refreshChatHeader()
             }
         },LinearLayout.LayoutParams(dp(58),dp(44)).apply{rightMargin=dp(2)})
-        header.addView(button("⏱",Color.TRANSPARENT,ink){
-            val message=smsComposeInput?.text?.toString()?.trim().orEmpty()
-            if(message.isBlank()){toast("Enter a message first");return@button}
-            val cal=java.util.Calendar.getInstance().apply{add(java.util.Calendar.MINUTE,5)}
-            android.app.DatePickerDialog(this,{_,y,m,d->
-                android.app.TimePickerDialog(this,{_,h,min->
-                    cal.set(y,m,d,h,min,0);cal.set(java.util.Calendar.MILLISECOND,0)
-                    if(cal.timeInMillis<=System.currentTimeMillis()){toast("Choose a future time");return@TimePickerDialog}
-                    ScheduledSmsStore.schedule(this,smsReceiver,message,cal.timeInMillis)
-                    smsComposeInput?.text?.clear()
-                    toast("SMS scheduled")
-                },cal.get(java.util.Calendar.HOUR_OF_DAY),cal.get(java.util.Calendar.MINUTE),true).show()
-            },cal.get(java.util.Calendar.YEAR),cal.get(java.util.Calendar.MONTH),cal.get(java.util.Calendar.DAY_OF_MONTH)).show()
-         }.apply{contentDescription="Schedule SMS"},LinearLayout.LayoutParams(dp(44),dp(44)))
-        header.addView(button("T",Color.TRANSPARENT,ink){
-            val prefs=getSharedPreferences("sms_templates",MODE_PRIVATE)
-            val values=prefs.getStringSet("items",emptySet()).orEmpty().toList().sorted()
-            val addTemplate={
-                val input=EditText(this).apply{hint="Template text";setTextColor(ink);setHintTextColor(mutedInk)}
-                android.app.AlertDialog.Builder(this).setTitle("New SMS template").setView(input)
-                    .setPositiveButton("Save"){_,_->val value=input.text.toString().trim();if(value.isNotBlank())prefs.edit().putStringSet("items",(values+value).toSet()).apply()}
-                    .setNegativeButton("Cancel",null).show().also{styleHistoryDialog(it)}
-            }
-            if(values.isEmpty()){addTemplate()}
-            else android.app.AlertDialog.Builder(this).setTitle("SMS templates").setItems(values.toTypedArray()){_,which->
-                smsComposeInput?.setText(values[which]);smsComposeInput?.setSelection(smsComposeInput?.text?.length?:0)
-            }.setNeutralButton("Add"){_,_->addTemplate()}.setNegativeButton("Close",null).show().also{styleHistoryDialog(it)}
-        }.apply{contentDescription="SMS templates"},LinearLayout.LayoutParams(dp(38),dp(44)))
         val avatarView=label((contactNameFor(smsReceiver)?:smsReceiver).firstOrNull()?.uppercase()?:"?",17f,Color.WHITE,true).apply{
             gravity=Gravity.CENTER;background=rounded(accent,90)
         }
@@ -5421,13 +4435,6 @@ class MainActivity : Activity() {
             setBackgroundColor(surface)
             setPadding(dp(10),dp(9),dp(10),dp(9))
         }
-        // Samsung Messages puts an add (contact) affordance beside the input.
-        composer.addView(label("+",22f,mutedInk,true).apply{
-            gravity=Gravity.CENTER
-            background=rounded(if(darkMode)Color.rgb(48,48,53) else Color.rgb(232,232,237),20)
-            isClickable=true;isFocusable=true;contentDescription="Insert contact"
-            setOnClickListener{press(this){showSmsContactPicker()}}
-        },LinearLayout.LayoutParams(dp(40),dp(40)).apply{rightMargin=dp(8)})
         smsComposeInput=EditText(this).apply{
             hint="Text message"
             setTextColor(ink);setHintTextColor(mutedInk);textSize=sp(15f)
@@ -5461,119 +4468,6 @@ class MainActivity : Activity() {
         if(route!=null)refreshSmsBalance(username)
         if(route==null)addSmsBubble("Unsupported SIP number. SMS supports 09644 and 09639 accounts.",false,"",true)
         else if(username.isBlank())addSmsBubble("Save your SIP account in Settings first.",false,"",true)
-    }
-
-    /** Inserts "Name number" at the cursor (or appends) in the SMS composer. */
-    private fun insertSmsContact(name:String, phone:String){
-        val input=smsComposeInput?:return
-        val existing=input.text?.toString().orEmpty()
-        val sep=if(existing.isEmpty()||existing.endsWith(" ")||existing.endsWith("\n"))"" else " "
-        val snippet="${name.trim()} ${formatPhoneForDisplay(phone)}".trim()
-        if(snippet.isBlank())return
-        input.text.append(sep+snippet)
-        input.setSelection(input.text.length)
-        updateSmsSendIcon()
-        input.requestFocus()
-    }
-
-    /** In-app contact picker for the SMS composer. Queries the provider off the
-     *  UI thread so opening it never blocks the chat screen. */
-    private fun showSmsContactPicker(){
-        if(checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED){
-            toast("Allow Contacts access to insert a contact")
-            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS),18)
-            return
-        }
-        val container=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL
-            setPadding(dp(14),dp(10),dp(14),dp(4))
-        }
-        val search=EditText(this).apply{
-            hint="Search name or number"
-            inputType=android.text.InputType.TYPE_CLASS_TEXT
-            setTextColor(ink);setHintTextColor(mutedInk);textSize=sp(15f)
-            setSingleLine(true)
-            setPadding(dp(14),dp(10),dp(14),dp(10))
-            background=rounded(if(darkMode)Color.rgb(38,38,42) else Color.rgb(238,238,242),18)
-        }
-        container.addView(search,LinearLayout.LayoutParams(-1,dp(46)))
-        val list=ListView(this).apply{
-            divider=ColorDrawable(this@MainActivity.divider)
-            dividerHeight=dp(1)
-            setPadding(0,dp(6),0,0)
-            clipToPadding=false
-        }
-        container.addView(list,LinearLayout.LayoutParams(-1,dp(340)))
-        val all=ArrayList<Pair<String,String>>()
-        val shown=ArrayList<Pair<String,String>>()
-        val adapter=object:android.widget.BaseAdapter(){
-            override fun getCount():Int=shown.size
-            override fun getItem(position:Int):Any=shown[position]
-            override fun getItemId(position:Int):Long=position.toLong()
-            override fun getView(position:Int,convertView:View?,parent:android.view.ViewGroup?):View{
-                val row=(convertView as? LinearLayout) ?: LinearLayout(this@MainActivity).apply{
-                    orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER_VERTICAL
-                    setPadding(dp(10),dp(8),dp(10),dp(8))
-                }
-                row.removeAllViews()
-                val item=shown[position]
-                row.addView(label(item.first,15f,ink,true).apply{gravity=Gravity.START},LinearLayout.LayoutParams(-1,-2))
-                row.addView(label(formatPhoneForDisplay(item.second),12f,mutedInk).apply{gravity=Gravity.START},LinearLayout.LayoutParams(-1,-2))
-                return row
-            }
-        }
-        list.adapter=adapter
-        fun applyFilter(){
-            val q=search.text.toString().trim()
-            shown.clear()
-            if(q.isBlank())shown.addAll(all.take(400))
-            else all.asSequence().filter{
-                it.first.contains(q,true)||it.second.filter(Char::isDigit).contains(q.filter(Char::isDigit))
-            }.take(400).forEach{shown.add(it)}
-            adapter.notifyDataSetChanged()
-        }
-        search.addTextChangedListener(object:android.text.TextWatcher{
-            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
-            override fun afterTextChanged(s:android.text.Editable?){applyFilter()}
-        })
-        val dialog=android.app.AlertDialog.Builder(this)
-            .setTitle("Insert contact")
-            .setView(container)
-            .setNegativeButton("Cancel",null)
-            .create()
-        list.setOnItemClickListener{_,_,position,_->
-            shown.getOrNull(position)?.let{insertSmsContact(it.first,it.second)}
-            dialog.dismiss()
-        }
-        dialog.show()
-        // Query the provider after the dialog is visible. The first contacts
-        // appear without freezing the keyboard or the chat thread.
-        Thread{
-            val rows=LinkedHashMap<String,Pair<String,String>>()
-            try{
-                contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                        ContactsContract.CommonDataKinds.Phone.NUMBER),
-                    null,null,
-                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} COLLATE NOCASE ASC"
-                )?.use{c->
-                    while(c.moveToNext()){
-                        val name=c.getString(0)?.trim().orEmpty()
-                        val phone=c.getString(1)?.trim().orEmpty()
-                        if(name.isBlank()||phone.isBlank())continue
-                        val key="${name.lowercase()}|${digitsOnly(phone).takeLast(10)}"
-                        if(!rows.containsKey(key))rows[key]=name to phone
-                    }
-                }
-            }catch(_:Exception){}
-            runOnUiThread{
-                all.clear();all.addAll(rows.values)
-                applyFilter()
-                if(all.isEmpty())toast("No contacts found on this device")
-            }
-        }.start()
     }
 
     private fun refreshSmsBalance(account:String){
@@ -5707,11 +4601,7 @@ class MainActivity : Activity() {
     }
     private fun contactActions(id:Long,name:String,phone:String){
         val p=getSharedPreferences("dialer",MODE_PRIVATE);val key="fav_$phone"
-        val recordKey=phone.filter(Char::isDigit).takeLast(11)
-        val recordingPrefs=getSharedPreferences("recording_settings",MODE_PRIVATE)
-        val autoDisabled=recordingPrefs.getBoolean("auto_disabled_$recordKey",false)
-        val items=arrayOf(if(p.getBoolean(key,false))"Remove favourite" else "Add favourite","Set speed dial","Preferred SIM for calls","Edit contact","Review duplicate contacts",if(autoDisabled)"Enable auto-record for this contact" else "Disable auto-record for this contact","Set contact ringtone","Call via SIM","Call via SIP")
-        android.app.AlertDialog.Builder(this).setTitle(name).setItems(items){_,which->when(which){0->p.edit().putBoolean(key,!p.getBoolean(key,false)).apply();1->showSpeedDialPicker(phone);2->chooseContactSim(phone);3->try{startActivity(Intent(Intent.ACTION_EDIT,ContactsContract.Contacts.CONTENT_URI.buildUpon().appendPath(id.toString()).build()))}catch(_:Exception){toast("Could not open contact editor")};4->reviewDuplicateContacts(name);5->recordingPrefs.edit().putBoolean("auto_disabled_$recordKey",!autoDisabled).apply();6->{pendingRingtoneContactId=id;try{startActivityForResult(Intent(android.media.RingtoneManager.ACTION_RINGTONE_PICKER).putExtra(android.media.RingtoneManager.EXTRA_RINGTONE_TYPE,android.media.RingtoneManager.TYPE_RINGTONE).putExtra(android.media.RingtoneManager.EXTRA_RINGTONE_TITLE,"Contact ringtone"),ringtoneRequestCode)}catch(_:Exception){toast("Ringtone picker unavailable")}};7->{number=phone;callSim()};8->{number=phone;startSipCall(phone)}}}.show().also{styleHistoryDialog(it)}
+        android.app.AlertDialog.Builder(this).setTitle(name).setItems(arrayOf(if(p.getBoolean(key,false))"Remove favourite" else "Add favourite","Set speed dial","Preferred SIM for calls","Edit contact","Review duplicate contacts","Call via SIM","Call via SIP")){_,which->when(which){0->p.edit().putBoolean(key,!p.getBoolean(key,false)).apply();1->showSpeedDialPicker(phone);2->chooseContactSim(phone);3->try{startActivity(Intent(Intent.ACTION_EDIT,ContactsContract.Contacts.CONTENT_URI.buildUpon().appendPath(id.toString()).build()))}catch(_:Exception){toast("Could not open contact editor")};4->reviewDuplicateContacts(name);5->{number=phone;callSim()};6->{number=phone;startSipCall(phone)}}}.show().also{styleHistoryDialog(it)}
     }
     private fun showSpeedDialPicker(phone:String){
         val prefs=getSharedPreferences("dialer",MODE_PRIVATE)
@@ -5793,7 +4683,7 @@ class MainActivity : Activity() {
 /** Sends SMS through the provider HTTP APIs using the saved SIP account.
  *  09644 uses the SYSSMS /sendtext API; 09639 uses Anbernet RAPI then WAPI.
  *  No Android SMS permission and no separate SMS password is required. */
-internal object SmsApi {
+private object SmsApi {
     enum class Route(val title:String){
         ITALK("09644 · SYSSMS"),
         ANBERNET("09639 · Anbernet")
@@ -5854,21 +4744,11 @@ internal object SmsApi {
             put("password",secret)
             put("clienttransid",transId)
         }.toString()
-        // TLS endpoints on the same allowlisted SYSSMS host used for /sendtext.
-        // v3 is primary; v2 answers some accounts when v3 returns a generic
-        // error. Credentials never leave this allowlisted HTTPS host.
-        var lastError=""
-        for(path in listOf("/api/v3/balance","/api/v2/balance")){
-            try{
-                val parsed=parseBalanceResponse(
-                    httpPostJson("https://portal.syssms.com:2781$path",json))
-                if(parsed.ok)return parsed
-                lastError=parsed.message
-            }catch(e:Exception){
-                lastError=e.localizedMessage?.take(160)?:"Network error"
-            }
-        }
-        return Result(false,lastError.ifBlank{"Could not read SMS balance"})
+        // TLS endpoint on the same allowlisted SYSSMS host used for /sendtext.
+        // The provider's HTTP-only IP was retired so credentials never cross
+        // the network in clear text.
+        val response=httpPostJson("https://portal.syssms.com:2781/api/v3/balance",json)
+        return parseBalanceResponse(response)
     }
 
     private fun fetchAnbernetBalance(account:String,password:String,opts:Map<String,String>):Result{
@@ -5990,16 +4870,13 @@ internal object SmsApi {
     }
 
     /** Reads only balance-like fields (case/underscore insensitive) or a label
-     *  immediately followed by a number. Dates, status codes and top-up hints
-     *  are ignored. A statusCode 0 must never become a fake 0.00 balance. */
+     *  immediately followed by a number. Dates and top-up hints are ignored. */
     private fun extractAmount(response:String):String?{
         fun clean(value:String):String?{
-            val m=Regex("""^[0-9][0-9,]*(?:\.[0-9]+)?$""").find(value.trim()) ?: return null
-            val number=m.value.replace(",","").toDoubleOrNull() ?: return null
-            if(!number.isFinite()||number<0)return null
-            return java.lang.String.format(java.util.Locale.US,"%.2f",number)
+            val m=Regex("""^[0-9][0-9,]*(?:\.[0-9]{1,2})?$""").find(value.trim()) ?: return null
+            return m.value
         }
-        val labeled=Regex("""(?i)(?:available\s*)?(?:balance|credit)\s*(?:is)?\s*:?\s*([0-9][0-9,]*(?:\.[0-9]+)?)""")
+        val labeled=Regex("""(?i)(?:available\s*)?(?:balance|credit)\s*(?:is)?\s*:?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)""")
         val trimmed=response.trim()
         if(trimmed.startsWith("{")||trimmed.startsWith("[")){
             try{
@@ -6015,26 +4892,23 @@ internal object SmsApi {
                                     clean(raw.toString())?.let{return it}
                                 }
                             }
-                            for(k in value.keys()){
-                                val child=value.opt(k) ?: continue
-                                if(child is org.json.JSONObject||child is org.json.JSONArray)
-                                    find(child)?.let{return it}
-                                if(child is String)labeled.find(child)?.let{return clean(it.groupValues[1])}
-                            }
+                            for(k in value.keys())find(value.opt(k))?.let{return it}
                         }
                         is org.json.JSONArray->{
                             for(i in 0 until value.length())find(value.opt(i))?.let{return it}
                         }
-                        is String->labeled.find(value)?.let{return clean(it.groupValues[1])}
+                        is String->{
+                            labeled.find(value)?.let{return it.groupValues[1]}
+                            clean(value)?.let{return it}
+                        }
                     }
                     return null
                 }
                 find(org.json.JSONTokener(trimmed).nextValue())?.let{return it}
             }catch(_:Exception){}
         }
-        labeled.find(trimmed)?.let{return clean(it.groupValues[1])}
-        if(!trimmed.startsWith("{")&&!trimmed.startsWith("["))return clean(trimmed)
-        return null
+        labeled.find(trimmed)?.let{return it.groupValues[1]}
+        return clean(trimmed)
     }
 
     fun normalizeMobile(raw:String):String{
@@ -6182,7 +5056,7 @@ internal object SmsApi {
 /** Encrypts the SIP password with an Android Keystore AES/GCM key so it is
  *  never stored in plain text in SharedPreferences. Legacy plain-text values
  *  are migrated transparently the first time they are read. */
-internal object SipSecretStore {
+private object SipSecretStore {
     private const val SECURE_PREFS = "secure_sip"
     private const val CIPHER_KEY = "pass_cipher"
     private const val KEY_ALIAS = "shtalk_sip_password"
