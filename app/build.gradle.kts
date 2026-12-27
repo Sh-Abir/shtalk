@@ -11,8 +11,8 @@ android {
         applicationId = "com.amader.dialing"
         minSdk = 26
         targetSdk = 35
-        versionCode = 59
-        versionName = "1.6.4"
+        versionCode = 60
+        versionName = "1.6.5"
         // Current distribution target is the attached Samsung ARM64 device.
         // Avoid packaging unused x86/32-bit native SIP binaries.
         ndk { abiFilters += listOf("arm64-v8a") }
