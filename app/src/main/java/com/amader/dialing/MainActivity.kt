@@ -2699,7 +2699,7 @@ class MainActivity : Activity() {
                 val asset=assets.optJSONObject(i)
                 if(asset!=null){
                     val name=asset.optString("name")
-                    if(name.startsWith("ShTalk",true)&&name.endsWith(".apk",true)){
+                    if((name.startsWith("ShTalk",true)||name.equals("app-release.apk",true))&&name.endsWith(".apk",true)){
                         apkUrl=trustedApkUrl(asset.optString("browser_download_url"),true)
                         sha256=asset.optString("digest").removePrefix("sha256:").takeIf{it.length==64}
                     }
