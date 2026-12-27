@@ -166,7 +166,8 @@ class SipCallNotificationService : Service() {
         if (!startedForeground) {
             val notification = buildNotification()
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    // FOREGROUND_SERVICE_TYPE_MICROPHONE exists from API 30.
                     startForeground(
                         NOTIFICATION_ID,
                         notification,
@@ -243,8 +244,20 @@ class SipCallNotificationService : Service() {
             "Speaker",
             servicePending(ACTION_SPEAKER, 102)
         )
-        val caller = Person.Builder().setName(displayName).build()
-        builder.setStyle(Notification.CallStyle.forOngoingCall(caller, servicePending(ACTION_END, 104)))
+        // Person is API 28 and CallStyle is API 31. On older devices a plain
+        // ongoing notification with an explicit End action is used instead;
+        // touching those classes there throws NoClassDefFoundError.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val caller = Person.Builder().setName(displayName).build()
+            builder.setStyle(Notification.CallStyle.forOngoingCall(caller, servicePending(ACTION_END, 104)))
+        } else {
+            @Suppress("DEPRECATION")
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "End",
+                servicePending(ACTION_END, 104)
+            )
+        }
 
         // Samsung hides CallStyle actions in the collapsed shade. Our own
         // RemoteViews renders the three controls on the expanded call row.
