@@ -2914,8 +2914,8 @@ class MainActivity : Activity() {
 
         fun settingField(hintText:String,value:String,input:Int=android.text.InputType.TYPE_CLASS_TEXT)=EditText(this@MainActivity).apply{
             hint=hintText;setText(value);inputType=input;setTextColor(ink);setHintTextColor(mutedInk)
-            setSingleLine(true);setPadding(dp(14),0,dp(14),0);minimumHeight=dp(50)
-            val bg=rounded(surface,16);bg.setStroke(dp(1),divider);background=bg
+            setSingleLine(true);setPadding(dp(16),0,dp(16),0);minimumHeight=dp(52)
+            val bg=rounded(if(ultimateTheme)tint(surface,18) else surface,16);bg.setStroke(dp(1),if(ultimateTheme)tint(accent,70) else divider);background=bg
         }
         fun maskedField(hintText:String,value:String)=settingField(hintText,value,
             android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD).apply{
@@ -2964,14 +2964,14 @@ class MainActivity : Activity() {
         fun settingsCard(title:String,subtitle:String,badge:String?=null,content:LinearLayout.()->Unit):LinearLayout {
             val card=LinearLayout(this@MainActivity).apply{
                 orientation=LinearLayout.VERTICAL
-                val bg=rounded(surface,24);bg.setStroke(dp(1),divider);background=bg
-                elevation=dp(3).toFloat();setPadding(dp(18),dp(17),dp(18),dp(17))
+                val bg=rounded(if(ultimateTheme)tint(surface,10) else surface,22);bg.setStroke(dp(1),if(ultimateTheme)tint(accent,45) else divider);background=bg
+                elevation=dp(if(ultimateTheme)4 else 2).toFloat();setPadding(dp(18),dp(16),dp(18),dp(16))
             }
             val head=LinearLayout(this@MainActivity).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
-            head.addView(View(this@MainActivity).apply{background=rounded(accent,3)},LinearLayout.LayoutParams(dp(4),dp(28)))
+            head.addView(View(this@MainActivity).apply{background=rounded(accent,4)},LinearLayout.LayoutParams(dp(5),dp(32)))
             val heading=LinearLayout(this@MainActivity).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.START}
-            heading.addView(label(title,16f,ink,true).apply{gravity=Gravity.START})
-            heading.addView(label(subtitle,12f,mutedInk).apply{gravity=Gravity.START;setPadding(0,dp(2),0,0)})
+            heading.addView(label(title,17f,ink,true).apply{gravity=Gravity.START})
+            heading.addView(label(subtitle,12f,mutedInk).apply{gravity=Gravity.START;setPadding(0,dp(3),0,0)})
             head.addView(heading,LinearLayout.LayoutParams(0,-2,1f).apply{leftMargin=dp(12)})
             if(!badge.isNullOrBlank())head.addView(label(badge,10f,accent,true).apply{
                 background=rounded(tint(accent,26),10);setPadding(dp(9),dp(4),dp(9),dp(4))
@@ -2985,10 +2985,10 @@ class MainActivity : Activity() {
 
         val root=LinearLayout(this@MainActivity).apply{
             orientation=LinearLayout.VERTICAL
-            setPadding(dp(18),statusInsetPx()+dp(12),dp(18),navigationInsetPx()+dp(18))
-            setBackgroundColor(page)
+             setPadding(dp(14),statusInsetPx()+dp(12),dp(14),navigationInsetPx()+dp(18))
+             setBackgroundColor(if(ultimateTheme)tint(page,10) else page)
         }
-        fun addCard(card:LinearLayout){root.addView(card,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(14)})}
+         fun addCard(card:LinearLayout){root.addView(card,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(12)})}
         fun leaveSettings(){
             hideDialKeyboard();mainVisible=true;renderedScreenKey="";recentsBodyCache=null;settingsDraft=null
             if(tab!="Recents")tab="Keypad"
@@ -2999,8 +2999,8 @@ class MainActivity : Activity() {
         // the theme, and the back control is always reachable at the top.
         val hero=LinearLayout(this@MainActivity).apply{
             orientation=LinearLayout.VERTICAL
-            background=roundedGradient(intArrayOf(tint(blue,30),tint(accent,20)),26)
-            elevation=dp(3).toFloat();setPadding(dp(18),dp(16),dp(18),dp(16))
+             background=roundedGradient(if(ultimateTheme)intArrayOf(tint(accent,42),tint(blue,28)) else intArrayOf(tint(blue,30),tint(accent,20)),26)
+             elevation=dp(if(ultimateTheme)5 else 3).toFloat();setPadding(dp(20),dp(18),dp(16),dp(18))
         }
         val heroTop=LinearLayout(this@MainActivity).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         heroTop.addView(label("Settings",23f,ink,true).apply{
@@ -3008,7 +3008,7 @@ class MainActivity : Activity() {
         },LinearLayout.LayoutParams(0,-2,1f))
         heroTop.addView(button("‹",Color.TRANSPARENT,ink){leaveSettings()},LinearLayout.LayoutParams(dp(44),dp(44)))
         hero.addView(heroTop,LinearLayout.LayoutParams(-1,-2))
-        hero.addView(label("Calls · messages · appearance",12f,mutedInk).apply{
+         hero.addView(label("Calls  ·  messages  ·  appearance",12f,mutedInk).apply{
             gravity=Gravity.START;setPadding(dp(2),dp(2),0,dp(12))
         })
         sipStatusView=label(
