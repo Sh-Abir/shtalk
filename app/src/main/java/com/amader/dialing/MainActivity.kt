@@ -386,7 +386,7 @@ class MainActivity : Activity() {
         // intent is consumed at once: a later launcher entry must never reveal
         // the last dialled number by itself.
         var callLinkOnCreate:Intent?=null
-        if(intent?.action==Intent.ACTION_DIAL||intent?.action==Intent.ACTION_VIEW){
+        if(intent?.action==Intent.ACTION_DIAL||intent?.action==Intent.ACTION_CALL||intent?.action==Intent.ACTION_VIEW){
             if(intent.data!=null)callLinkOnCreate=intent
             setIntent(Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) })
         }
@@ -454,7 +454,7 @@ class MainActivity : Activity() {
         super.onNewIntent(newIntent)
         if(newIntent==null)return
         setIntent(newIntent)
-        if(newIntent.action==Intent.ACTION_DIAL||newIntent.action==Intent.ACTION_VIEW){
+        if(newIntent.action==Intent.ACTION_DIAL||newIntent.action==Intent.ACTION_CALL||newIntent.action==Intent.ACTION_VIEW){
             val link=newIntent.takeIf{it.data!=null}
             setIntent(Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) })
             link?.let { handleCallLink(it) }
@@ -1953,7 +1953,7 @@ class MainActivity : Activity() {
         return target.takeIf{it.isNotBlank()}
     }
     private fun handleCallLink(intent:Intent):Boolean{
-        if(intent.action!=Intent.ACTION_DIAL&&intent.action!=Intent.ACTION_VIEW)return false
+        if(intent.action!=Intent.ACTION_DIAL&&intent.action!=Intent.ACTION_CALL&&intent.action!=Intent.ACTION_VIEW)return false
         val data=intent.data?:return false
         val target=parseCallLink(data.toString())?:return false
         hideDialKeyboard()
@@ -2516,7 +2516,7 @@ class MainActivity : Activity() {
                 toast(if(LinphoneSipEngine.toggleBluetoothRoute())"Bluetooth audio on" else "Bluetooth audio device unavailable")
             }),
             control(R.drawable.ic_call_record,R.drawable.ic_call_record_on,"Record",{LinphoneSipEngine.recordingActive},{
-                val on=LinphoneSipEngine.toggleRecording()
+                 val on=LinphoneSipEngine.toggleRecording();sipControlRefresh?.invoke()
                 toast(if(on)"Recording started" else if(LinphoneSipEngine.recordingError.isNotBlank())"Recording failed: ${LinphoneSipEngine.recordingError}" else "Recording stopped")
             },missedInk)
         ),LinearLayout.LayoutParams(-1,dp(88)))

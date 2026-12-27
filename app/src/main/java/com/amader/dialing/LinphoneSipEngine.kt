@@ -102,6 +102,7 @@ object LinphoneSipEngine {
     // the just-ended call must never abort a new INVITE.
     @Volatile private var earlyCall: Call? = null
     @Volatile private var autoRecordingStarted: Boolean = false
+    @Volatile private var autoRecordArmed: Boolean = true
     @Volatile private var speakerEnabled: Boolean = false
     // Last proximity reading from the in-call screen. Kept here so a headset
     // disconnect can restore the correct handset route even when the Activity
@@ -576,7 +577,7 @@ object LinphoneSipEngine {
         // restart a recording the user had deliberately stopped, and a
         // rejected "already recording" set recordingActive=false so the final
         // export was skipped entirely.
-        if (state == Call.State.StreamsRunning && !autoRecordingStarted &&
+        if (state == Call.State.StreamsRunning && autoRecordArmed && !autoRecordingStarted &&
             call.params.recordFile?.isNotBlank() == true) {
             // Claim the auto-start flag first, then let the synchronized helper
             // decide: a manual toggle may already have claimed the recording.
@@ -825,12 +826,9 @@ object LinphoneSipEngine {
             val recordKey=target.filter(Char::isDigit).takeLast(11)
             val autoRecordDisabled=context.getSharedPreferences("recording_settings",Context.MODE_PRIVATE)
                 .getBoolean("auto_disabled_$recordKey",false)
-            if(!autoRecordDisabled){
-                params.recordFile = recordingFile.absolutePath
-                activeRecordingFile=recordingFile
-            }else{
-                activeRecordingFile=null
-            }
+            autoRecordArmed=!autoRecordDisabled
+            params.recordFile = recordingFile.absolutePath
+            activeRecordingFile=recordingFile
             // Arm these BEFORE inviteAddressWithParams(): Linphone can emit its
             // first state synchronously, while activeCall is still null.
             earlyCallState = null
@@ -1037,6 +1035,7 @@ object LinphoneSipEngine {
             recordingExportStarted = false
             recordingError = ""
             autoRecordingStarted = false
+            autoRecordArmed = true
             recordedThisCall = false
         }
     }
@@ -1045,6 +1044,11 @@ object LinphoneSipEngine {
      *  reservation prevents an auto-start and a manual tap from both issuing
      *  startRecording() for the same file. */
     private fun startRecordingFor(call: Call): Boolean {
+        if(callState!=Call.State.StreamsRunning){recordingError="Recording is available after call connects";publish(status,recordingError);return false}
+        if(call.params.recordFile.isNullOrBlank()){
+            val folder=File(appContext?.getExternalFilesDir(null)?:appContext?.filesDir,"CallRecordings").apply{mkdirs()}
+            val file=File(folder,"SIP_manual_${System.currentTimeMillis()}.wav");call.params.recordFile=file.absolutePath;activeRecordingFile=file
+        }
         val claimed = synchronized(this) {
             if (manualRecording || recordingActive ||
                 try { call.isRecording } catch (_: Exception) { false }) false
