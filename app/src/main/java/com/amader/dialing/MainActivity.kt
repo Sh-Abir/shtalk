@@ -1437,13 +1437,22 @@ class MainActivity : Activity() {
             head.addView(tools,LinearLayout.LayoutParams(-1,dp(56)).apply{topMargin=dp(74)})
             }
         }else{
-            val bar=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(28),0,dp(17),0)}
-            if(tab=="Keypad") bar.addView(Space(this),LinearLayout.LayoutParams(0,dp(44),1f))
-            else bar.addView(label(if(tab=="Contacts") "ShTalk" else "Favourites",22f,ink,true).apply{typeface=brandTypeface;gravity=Gravity.CENTER_VERTICAL},LinearLayout.LayoutParams(0,dp(54),1f))
-            if(tab=="Contacts") bar.addView(button("＋", Color.TRANSPARENT, ink) { showAddContact() }.apply{textSize=sp(28f);setPadding(0,0,0,0);contentDescription="Add contact"},LinearLayout.LayoutParams(dp(40),dp(48)))
-            bar.addView(searchButton,LinearLayout.LayoutParams(dp(40),dp(48)))
-            bar.addView(overflowButton,LinearLayout.LayoutParams(dp(36),dp(48)))
-            head.addView(bar,LinearLayout.LayoutParams(-1,dp(56)).apply{topMargin=if(tab=="Keypad")dp(0) else dp(3)})
+            if(ultimateTheme){
+                val hero=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(16),dp(14),dp(14));background=roundedGradient(if(darkMode)intArrayOf(0xFF242650.toInt(),0xFF171A35.toInt()) else intArrayOf(0xFFEDE9FF.toInt(),0xFFF9F7FF.toInt()),28);elevation=dp(4).toFloat()}
+                val top=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+                top.addView(label(if(tab=="Contacts")"Contacts" else if(tab=="Keypad")"Dialer" else "Favourites",24f,ink,true).apply{gravity=Gravity.START},LinearLayout.LayoutParams(0,dp(42),1f))
+                if(tab=="Contacts")top.addView(button("＋",Color.TRANSPARENT,accent){showAddContact()}.apply{textSize=sp(26f);contentDescription="Add contact"},LinearLayout.LayoutParams(dp(44),dp(44)))
+                top.addView(searchButton,LinearLayout.LayoutParams(dp(44),dp(44)));top.addView(overflowButton,LinearLayout.LayoutParams(dp(40),dp(44)));hero.addView(top)
+                hero.addView(label(if(tab=="Keypad")"Fast dial · SIM + SIP" else "Your people, ready when you are",12f,mutedInk).apply{gravity=Gravity.START;setPadding(0,dp(3),0,0)})
+                head.addView(hero,LinearLayout.LayoutParams(-1,dp(96)).apply{setMargins(dp(12),dp(8),dp(12),dp(10))})
+            }else{
+                val bar=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(28),0,dp(17),0)}
+                if(tab=="Keypad") bar.addView(Space(this),LinearLayout.LayoutParams(0,dp(44),1f))
+                else bar.addView(label(if(tab=="Contacts") "ShTalk" else "Favourites",22f,ink,true).apply{typeface=brandTypeface;gravity=Gravity.CENTER_VERTICAL},LinearLayout.LayoutParams(0,dp(54),1f))
+                if(tab=="Contacts") bar.addView(button("＋", Color.TRANSPARENT, ink) { showAddContact() }.apply{textSize=sp(28f);setPadding(0,0,0,0);contentDescription="Add contact"},LinearLayout.LayoutParams(dp(40),dp(48)))
+                bar.addView(searchButton,LinearLayout.LayoutParams(dp(40),dp(48)));bar.addView(overflowButton,LinearLayout.LayoutParams(dp(36),dp(48)))
+                head.addView(bar,LinearLayout.LayoutParams(-1,dp(56)).apply{topMargin=if(tab=="Keypad")dp(0) else dp(3)})
+            }
         }
         // For Recents the header (big "ShTalk" title + tools) lives INSIDE the
         // scroll content so it scrolls away and returns naturally, exactly like
