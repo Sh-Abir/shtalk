@@ -1702,7 +1702,8 @@ class MainActivity : Activity() {
             val r=row().apply{setPadding(0,0,0,0)}; line.forEach { key ->
                 val keyButton=LinearLayout(this).apply{
                     orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
-                    background=RippleDrawable(ColorStateList.valueOf(if(darkMode)0x29FFFFFF else 0x1A000000),rounded(Color.TRANSPARENT,40),rounded(Color.WHITE,40))
+                     background=if(ultimateTheme)RippleDrawable(ColorStateList.valueOf(if(darkMode)0x35FFFFFF else 0x18000000),roundedGradient(if(darkMode)intArrayOf(0xFF25274A.toInt(),0xFF1D1F3A.toInt()) else intArrayOf(0xFFFFFFFF.toInt(),0xFFF0EDFF.toInt()),28),null) else RippleDrawable(ColorStateList.valueOf(if(darkMode)0x29FFFFFF else 0x1A000000),rounded(Color.TRANSPARENT,40),rounded(Color.WHITE,40))
+                     elevation=dp(if(ultimateTheme)4 else 0).toFloat()
                     isClickable=true;isFocusable=true;contentDescription=if(key=="*")"Star" else if(key=="#")"Pound" else key
                     
                     val contentGroup = LinearLayout(this@MainActivity).apply {
@@ -1740,7 +1741,7 @@ class MainActivity : Activity() {
                     // Keep every keypad row at one fixed height.  Previously the
                     // typed/T9 state used a shorter row than the blank state,
                     // which made the entire keypad jump upward on the first tap.
-                    val lp=LinearLayout.LayoutParams(0,dp(if(compactHeight)62 else 72),1f);r.addView(keyButton,lp)
+                     val lp=LinearLayout.LayoutParams(0,dp(if(compactHeight)62 else if(ultimateTheme)78 else 72),1f).apply{if(ultimateTheme){setMargins(dp(5),dp(5),dp(5),dp(5))}};r.addView(keyButton,lp)
             }; body.addView(r)
         }
         // Samsung shows only the green call button on an empty keypad; the
