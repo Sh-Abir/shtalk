@@ -2756,7 +2756,7 @@ class MainActivity : Activity() {
         val path=uri.path.orEmpty()
         val allowed=if(github)
             (host=="github.com"&&path.startsWith("/Sh-Abir/shtalk/releases/download/"))||
-                host=="objects.githubusercontent.com"||host=="githubusercontent.com"
+                host=="objects.githubusercontent.com"||host=="githubusercontent.com"||host=="release-assets.githubusercontent.com"
         else host=="amader-net.com"&&path.startsWith("/static/downloads/shtalk/")
         require(allowed){"APK host is not allowed"}
         return raw
