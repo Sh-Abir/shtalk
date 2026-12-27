@@ -598,7 +598,11 @@ class MainActivity : Activity() {
         view.setOnLongClickListener{action();true}
         applySamsungTap(view, targetContent)
     }
-    private fun rounded(color: Int, radius: Int = 24): GradientDrawable = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    private fun rounded(color: Int, radius: Int = 24): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius=dp(if(ultimateTheme)(radius+4).coerceAtMost(34) else radius).toFloat()
+        if(ultimateTheme&&color!=Color.TRANSPARENT)setStroke(dp(1),if(darkMode)0x553F4270 else 0x332F285E)
+    }
     private fun roundedGradient(colors: IntArray, radius: Int = 24): GradientDrawable = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply { cornerRadius = dp(radius).toFloat() }
     /**
      * Samsung's swipe-to-call snap-back uses the SESL recover animator's
@@ -654,6 +658,7 @@ class MainActivity : Activity() {
     private fun press(view:View,action:()->Unit){action();view.animate().scaleX(.97f).scaleY(.97f).setDuration(20).withEndAction{view.animate().scaleX(1f).scaleY(1f).setDuration(25).start()}.start()}
     private fun label(text: String, size: Float, color: Int = ink, bold: Boolean = false): TextView = TextView(this).apply {
         this.text = text; textSize = sp(size); setTextColor(color); gravity = Gravity.CENTER; includeFontPadding=false
+        if(ultimateTheme)letterSpacing=if(size>=16f).01f else .005f
         setTypeface(if(bold)uiMedium else uiRegular)
     }
     /** Samsung dialpad sizes come from dp dimens (43dp digits, 33dp keys,
@@ -664,9 +669,9 @@ class MainActivity : Activity() {
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, size * screenScale)
         }
     private fun button(text: String, color: Int, textColor: Int = Color.WHITE, click: () -> Unit): TextView = label(text, 15f, textColor, true).apply {
-        val base=rounded(color,16); if(color!=Color.TRANSPARENT)base.setStroke(dp(1),if(darkMode)0x445B6570 else 0x223A4854)
+        val base=rounded(color,if(ultimateTheme)20 else 16); if(color!=Color.TRANSPARENT&&!ultimateTheme)base.setStroke(dp(1),if(darkMode)0x445B6570 else 0x223A4854)
         background = RippleDrawable(ColorStateList.valueOf(if(darkMode) 0x29FFFFFF else 0x1A000000),base,rounded(0xFFFFFFFF.toInt(),16))
-        setPadding(dp(14), dp(10), dp(14), dp(10)); minimumHeight=dp(50); elevation=dp(1).toFloat(); isClickable = true; isFocusable=true
+        setPadding(dp(if(ultimateTheme)18 else 14), dp(if(ultimateTheme)12 else 10), dp(if(ultimateTheme)18 else 14), dp(if(ultimateTheme)12 else 10)); minimumHeight=dp(if(ultimateTheme)54 else 50); elevation=dp(if(ultimateTheme)3 else 1).toFloat(); isClickable = true; isFocusable=true
         setOnClickListener { click() }
         applySamsungTap(this)
     }
